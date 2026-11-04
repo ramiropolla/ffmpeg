@@ -487,6 +487,7 @@ static int translate_linear_op(SwsUOpList *ops, const SwsOp *op)
 
     const SwsPixel one = ff_sws_pixel_from_q64(uop.type, (AVRational64) {1, 1});
     const uint32_t mask = ff_sws_linear_mask(&op->lin);
+    bool diagonal = true;
 
     for (int i = 0; i < 4; i++) {
         if (!SWS_OP_NEEDED(op, i) || !(mask & SWS_MASK_ROW(i))) {
@@ -504,7 +505,23 @@ static int translate_linear_op(SwsUOpList *ops, const SwsOp *op)
                 uop.par.lin.zero |= SWS_MASK(i, j);
             else if (j < 4 && k.num == k.den)
                 uop.par.lin.one |= SWS_MASK(i, j);
+            if (k.num != 0)
+                diagonal &= (i == j);
         }
+    }
+
+    if (diagonal) {
+        SwsUOp mul = {
+            .uop  = SWS_UOP_MUL,
+            .type = uop.type,
+            .mask = uop.mask,
+        };
+        int packed_i = 0;
+        for (int i = 0; i < 4; i++) {
+            if (SWS_COMP_TEST(mul.mask, i))
+                mul.par.vec4.indices[i] = set_vec4_val(&mul, op->lin.m[i][i], &packed_i);
+        }
+        return ff_sws_uop_list_append(ops, &mul);
     }
 
     return ff_sws_uop_list_append(ops, &uop);
