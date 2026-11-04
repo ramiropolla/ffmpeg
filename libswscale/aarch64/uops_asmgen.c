@@ -885,10 +885,10 @@ static void asmgen_uop_max(SwsAArch64Context *s, const SwsAArch64UOpImplParams *
 }
 
 /*********************************************************************/
-/* SWS_UOP_SCALE: multiply masked components by scalar */
+/* SWS_UOP_MUL: multiply masked components by scalar */
 
-static void asmgen_uop_scale(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
-                             SwsAArch64UOpRegs *regs)
+static void asmgen_uop_mul(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
+                           SwsAArch64UOpRegs *regs)
 {
     RasmContext *r = s->rctx;
     RasmOp *sl       = regs->sl;
