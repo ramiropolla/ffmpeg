@@ -314,8 +314,8 @@ static void asmgen_setup_max(SwsAArch64Context *s, const SwsAArch64UOpImplParams
     asmgen_setup_vec4(s, p, regs, "max");
 }
 
-static void asmgen_setup_scale(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
-                               SwsAArch64UOpRegs *regs)
+static void asmgen_setup_mul(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
+                             SwsAArch64UOpRegs *regs)
 {
     RasmContext *r = s->rctx;
     RasmOp scale_vec = regs->vk[0];
@@ -647,7 +647,7 @@ static void asmgen_uop_cps(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
     case SWS_UOP_ADD:          asmgen_setup_add(s, p, &s->regs);          break;
     case SWS_UOP_MIN:          asmgen_setup_min(s, p, &s->regs);          break;
     case SWS_UOP_MAX:          asmgen_setup_max(s, p, &s->regs);          break;
-    case SWS_UOP_SCALE:        asmgen_setup_scale(s, p, &s->regs);        break;
+    case SWS_UOP_MUL:          asmgen_setup_mul(s, p, &s->regs);          break;
     case SWS_UOP_LINEAR:       asmgen_setup_linear(s, p, &s->regs);       break;
     case SWS_UOP_LINEAR_FMA:   asmgen_setup_linear(s, p, &s->regs);       break;
     case SWS_UOP_DITHER:       asmgen_setup_dither(s, p, &s->regs);       break;
@@ -682,7 +682,7 @@ static void asmgen_uop_cps(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
     case SWS_UOP_ADD:          asmgen_uop_add(s, p, &s->regs);          break;
     case SWS_UOP_MIN:          asmgen_uop_min(s, p, &s->regs);          break;
     case SWS_UOP_MAX:          asmgen_uop_max(s, p, &s->regs);          break;
-    case SWS_UOP_SCALE:        asmgen_uop_scale(s, p, &s->regs);        break;
+    case SWS_UOP_MUL:          asmgen_uop_mul(s, p, &s->regs);          break;
     case SWS_UOP_LINEAR:       asmgen_uop_linear(s, p, &s->regs);       break;
     case SWS_UOP_LINEAR_FMA:   asmgen_uop_linear(s, p, &s->regs);       break;
     case SWS_UOP_DITHER:       asmgen_uop_dither(s, p, &s->regs);       break;
