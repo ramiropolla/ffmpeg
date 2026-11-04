@@ -141,7 +141,7 @@ static inline int aarch64_priv_size(const SwsAArch64UOpImplParams *params)
     case SWS_UOP_MIN:
     case SWS_UOP_MAX:
         return 16 * ff_sws_vec4_count(&params->par.vec4, params->mask);
-    case SWS_UOP_SCALE:
+    case SWS_UOP_MUL:
         return ff_sws_pixel_type_size(params->type);
     case SWS_UOP_LINEAR:
         /* packed coefficients and offsets broadcast into full vectors */
