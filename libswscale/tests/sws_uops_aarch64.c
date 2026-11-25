@@ -447,6 +447,8 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
     case SWS_UOP_RW_SHUFFLE:
         av_strlcatf(func_name, sizeof(func_name), "_%u_%u_%u", par->shuffle.clear,
                     par->shuffle.read_size, par->shuffle.write_size);
+        if (params->block_size) /* lane mode */
+            av_strlcatf(func_name, sizeof(func_name), "_lane%u", params->block_size);
         if (params->inorder)
             av_strlcatf(func_name, sizeof(func_name), "_inorder");
         break;
