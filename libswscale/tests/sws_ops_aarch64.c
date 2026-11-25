@@ -236,7 +236,8 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     if (!uops)
         return AVERROR(ENOMEM);
 
-    SwsUOpFlags flags = SWS_UOP_FLAG_VEC4 | SWS_UOP_FLAG_PUNNING;
+    SwsUOpFlags flags = SWS_UOP_FLAG_VEC4 | SWS_UOP_FLAG_PUNNING |
+                        SWS_UOP_FLAG_PSHUFB;
     if (!(ctx->flags & SWS_BITEXACT))
         flags |= SWS_UOP_FLAG_FMA;
     ret = ff_sws_ops_translate(ctx, ops, flags, uops);
@@ -262,6 +263,13 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
              * and do not use fmla (selected by SWS_BITEXACT).
              */
             params.uop = SWS_UOP_LINEAR;
+            ret = aarch64_collect_op(&params, root);
+            if (ret < 0)
+                goto end;
+        }
+        if (params.uop == SWS_UOP_RW_SHUFFLE) {
+            /* Generate the functions for both kinds of cores. */
+            params.inorder = 1;
             ret = aarch64_collect_op(&params, root);
             if (ret < 0)
                 goto end;
