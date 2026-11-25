@@ -24,6 +24,7 @@
 #include "libavutil/avstring.h"
 #include "libavutil/tree.h"
 
+#include "cores.h"
 #include "ops_impl_conv.c"
 
 /**
@@ -184,6 +185,96 @@ static int aarch64_setup(const SwsUOp *uop, const SwsAArch64OpImplParams *p,
 }
 
 /*********************************************************************/
+/**
+ * Packed shuffle fast path. The entire conversion is performed by a single
+ * standalone function, which keeps the tbl indices (and the clear values)
+ * in vector registers for the whole call. See shuffle_layout() in
+ * ops_impl.h for more details. The function is scheduled for in-order or
+ * out-of-order cores depending on `inorder`.
+ */
+static int compile_shuffle_aarch64(SwsContext *ctx, const SwsUOp *uop,
+                                   bool inorder, SwsCompiledOp *out)
+{
+    const SwsShuffleUOp *par = &uop->par.shuffle;
+
+    SwsAArch64OpImplParams params = { 0 };
+    convert_to_aarch64_impl(uop, 0, &params);
+    params.inorder = inorder;
+    SwsOpFunc func = (SwsOpFunc) aarch64_lookup(&params);
+    if (!func)
+        return AVERROR(ENOTSUP);
+
+    SwsAArch64ShuffleLayout l;
+    if (shuffle_layout(par->read_size, par->write_size, par->clear, &l) < 0)
+        return AVERROR(ENOTSUP);
+
+    /**
+     * Input byte index for each output byte (or -1 to clear), and the
+     * clear value of each output byte. The pattern, including the clear
+     * values, repeats every `stride` output bytes.
+     */
+    int8_t shuffle[SHUFFLE_MAX_BYTES];
+    uint8_t clear_vals[SHUFFLE_MAX_BYTES];
+    const int max_size = FFMAX(par->read_size, par->write_size);
+    const int stride = par->write_size;
+    const int groups = ff_sws_shuffle_mask(uop, shuffle, clear_vals,
+                                           l.groups * max_size);
+    if (groups < 0)
+        return groups;
+    av_assert0(groups == l.groups);
+    const int pixels = l.groups * uop->data.shuffle.pixels;
+
+    /**
+     * There is one tbl index vector per distinct set of indices (relative
+     * to the first table slot they reference), followed by a vector with
+     * the clear values of one repetition of the pattern (if needed). See
+     * shuffle_layout() for which output vector registers share them. Bytes
+     * that are to be cleared get the index of their clear value in the
+     * clear value register of the table, or an out of range index if their
+     * clear value is 0, so that tbl sets them to zero.
+     */
+    const bool clear = par->clear;
+    av_assert0(stride <= 16);
+    uint8_t *priv = av_mallocz(16 * (l.num_idx + clear));
+    if (!priv)
+        return AVERROR(ENOMEM);
+    if (clear) {
+        for (int j = 0; j < stride; j++)
+            priv[16 * l.num_idx + j] = shuffle[j] < 0 ? clear_vals[j] : 0;
+    }
+    for (int k = 0; k < l.num_out; k++) {
+        uint8_t *idx = priv + 16 * l.idx[k];
+        const int clr_idx = clear ? 16 * (shuffle_clr_slot(&l, k) - l.tlo[k]) : 0;
+        for (int j = 0; j < 16; j++) {
+            const int pos = 16 * k + j;
+            const int val = pos < l.out_bytes ? shuffle[pos] : -1;
+            av_assert0(val < 0 || (val >= 16 * l.lo[k] && val < 16 * (l.hi[k] + 1)));
+            const int slot = val >= 0 ? shuffle_slot(l.clr_tbl, val >> 4) - l.tlo[k] : 0;
+            av_assert0(slot >= 0 && slot < l.tnum[k]);
+            if (val >= 0)
+                idx[j] = 16 * slot + (val & 15);
+            else if (pos < l.out_bytes && clear_vals[pos])
+                idx[j] = clr_idx + pos % stride;
+            else
+                idx[j] = 0xff;
+        }
+    }
+
+    *out = (SwsCompiledOp) {
+        .func        = func,
+        .priv        = priv,
+        .free        = av_free,
+        .slice_align = 1,
+        .block_size  = pixels,
+        .over_read   = { 0 }, /* partial input vectors are loaded exactly */
+        .over_write  = { 0 }, /* partial output vectors are stored exactly */
+        .cpu_flags   = AV_CPU_FLAG_NEON,
+    };
+
+    return 0;
+}
+
+/*********************************************************************/
 static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
                                 SwsCompiledOp *out)
 {
@@ -192,6 +283,18 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
     const int cpu_flags = av_get_cpu_flags();
     if (!(cpu_flags & AV_CPU_FLAG_NEON))
         return AVERROR(ENOTSUP);
+
+    if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_RW_SHUFFLE) {
+        const SwsUOp *uop = &uops->ops[0];
+        const bool inorder = ff_sws_aarch64_get_cores()->mode == SWS_AARCH64_CORES_INORDER;
+        ret = compile_shuffle_aarch64(ctx, uop, inorder, out);
+        if (ret >= 0) {
+            char name[SWS_UOP_NAME_MAX];
+            ff_sws_uop_name(uop, name);
+            av_log(ctx, AV_LOG_VERBOSE, "Using aarch64 packed shuffle fast path: %s\n", name);
+        }
+        return ret;
+    }
 
     /* Use at most two full vregs during the widest precision section */
     int block_size = (uops->pixel_size_max == 4) ? 8 : 16;
@@ -259,7 +362,8 @@ static int compile_ops_aarch64(SwsContext *ctx, const SwsOpList *ops,
     if (!uops)
         return AVERROR(ENOMEM);
 
-    SwsUOpFlags flags = SWS_UOP_FLAG_VEC4 | SWS_UOP_FLAG_PUNNING;
+    SwsUOpFlags flags = SWS_UOP_FLAG_VEC4 | SWS_UOP_FLAG_PUNNING |
+                        SWS_UOP_FLAG_PSHUFB;
     if (!(ctx->flags & SWS_BITEXACT))
         flags |= SWS_UOP_FLAG_FMA;
     int ret = ff_sws_ops_translate(ctx, ops, flags, uops);
