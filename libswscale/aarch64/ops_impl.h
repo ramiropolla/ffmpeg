@@ -113,6 +113,9 @@ static inline bool mul_by_element(SwsPixelType type)
  * the same input offsets relative to their first input vector register,
  * have the same tbl indices, and share a single index vector.
  *
+ * The `bytes` parameter of shuffle_layout() overrides SHUFFLE_MAX_BYTES
+ * for the lane mode (see shuffle_lane_bytes()), if it is not 0.
+ *
  * Without non-zero clear values, the cleared bytes get an out of range
  * index, so that tbl sets them to zero, and the table slots are the input
  * vector registers (clr_tbl 0). Non-zero clear values are taken by the tbl
@@ -229,11 +232,12 @@ static inline int shuffle_tables(int read_size, int write_size, int clr_tbl,
     return 0;
 }
 
-static inline int shuffle_layout(int read_size, int write_size, int clear,
-                                 SwsAArch64ShuffleLayout *l)
+static inline int shuffle_layout(int read_size, int write_size, int bytes,
+                                 int clear, SwsAArch64ShuffleLayout *l)
 {
     const int max_size = read_size > write_size ? read_size : write_size;
-    const int bytes = SHUFFLE_MAX_BYTES;
+    if (!bytes)
+        bytes = SHUFFLE_MAX_BYTES;
     if (!read_size || !write_size || max_size > bytes)
         return -1;
     /**
