@@ -724,7 +724,8 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
 
     SwsAArch64ShuffleLayout l;
     const bool clear = par->clear;
-    av_assert0(shuffle_layout(par->read_size, par->write_size, clear, &l) == 0);
+    av_assert0(shuffle_layout(par->read_size, par->write_size, p->block_size,
+                              clear, &l) == 0);
 
     /**
      * Register assignment: without clear values, inputs from v0 (tbl
