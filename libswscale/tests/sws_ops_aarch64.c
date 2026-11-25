@@ -183,7 +183,10 @@ static int aarch64_op_impl_cmp(const void *a, const void *b)
             return (int) para->dither.size_log2 - parb->dither.size_log2;
         break;
     }
-    case SWS_UOP_RW_SHUFFLE:
+    case SWS_UOP_RW_SHUFFLE: {
+        const int cmp = memcmp(&pa->ldst, &pb->ldst, sizeof(pa->ldst));
+        if (cmp)
+            return cmp;
         if (para->shuffle.clear != parb->shuffle.clear)
             return (int) para->shuffle.clear - parb->shuffle.clear;
         if (para->shuffle.read_size != parb->shuffle.read_size)
@@ -193,6 +196,7 @@ static int aarch64_op_impl_cmp(const void *a, const void *b)
         if (pa->inorder != pb->inorder)
             return (int) pa->inorder - pb->inorder;
         break;
+    }
     }
 
     if (pa->block_size != pb->block_size)
@@ -277,6 +281,13 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
         if (params.uop == SWS_UOP_RW_SHUFFLE) {
             /* Generate the functions for both kinds of cores. */
             params.inorder = 1;
+            ret = aarch64_collect_op(&params, s);
+            if (ret < 0)
+                goto end;
+        }
+        if (params.uop == SWS_UOP_RW_SHUFFLE &&
+            convert_to_aarch64_ldst(&uops->ops[i], &params)) {
+            /* Generate the structured variant (used on in-order cores). */
             ret = aarch64_collect_op(&params, s);
             if (ret < 0)
                 goto end;
@@ -445,6 +456,15 @@ static void serialize_op(AVBPrint *bp, const SwsAArch64OpImplParams *params)
         av_strlcatf(func_name, sizeof(func_name), "_%04x_%u", dither_to_mask(params, &par->dither), par->dither.size_log2);
         break;
     case SWS_UOP_RW_SHUFFLE:
+        if (params->ldst.num_in) {
+            const SwsAArch64ShuffleLdSt *ldst = &params->ldst;
+            av_strlcatf(func_name, sizeof(func_name), "_ld%u_st%u_%s_",
+                        ldst->num_in, ldst->num_out,
+                        pixel_type_names[params->type]);
+            for (int k = 0; k < ldst->num_out; k++)
+                av_strlcatf(func_name, sizeof(func_name), "%x", ldst->src[k] & 0xf);
+            break;
+        }
         av_strlcatf(func_name, sizeof(func_name), "_%u_%u_%u", par->shuffle.clear,
                     par->shuffle.read_size, par->shuffle.write_size);
         if (params->block_size) /* lane mode */
@@ -454,7 +474,7 @@ static void serialize_op(AVBPrint *bp, const SwsAArch64OpImplParams *params)
         break;
     }
     if (params->uop == SWS_UOP_RW_SHUFFLE) {
-        /* Type and mask are always the same. */
+        /* The mask is always the same, and the type is in the name if it varies. */
         av_strlcatf(func_name, sizeof(func_name), "_neon,");
     } else {
         av_strlcatf(func_name, sizeof(func_name), "_%u_%s_%04x_neon,",
@@ -517,6 +537,12 @@ static void serialize_op(AVBPrint *bp, const SwsAArch64OpImplParams *params)
                    par->shuffle.clear, par->shuffle.read_size, par->shuffle.write_size);
         if (params->inorder)
             av_bprintf(bp, ", .inorder = 1");
+        if (params->ldst.num_in) {
+            const SwsAArch64ShuffleLdSt *ldst = &params->ldst;
+            av_bprintf(bp, ", .ldst = { .num_in = %u, .num_out = %u, .src = {%d, %d, %d, %d} }",
+                       ldst->num_in, ldst->num_out,
+                       ldst->src[0], ldst->src[1], ldst->src[2], ldst->src[3]);
+        }
         break;
     }
     av_bprintf(bp, " })");
