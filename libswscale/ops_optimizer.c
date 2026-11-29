@@ -1070,8 +1070,6 @@ typedef struct ShuffleComp {
 static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
                              SwsUOp *out)
 {
-    if (!uops->num_ops)
-        return AVERROR(EINVAL);
     const SwsUOp *read  = &uops->ops[0];
     const SwsUOp *write = &uops->ops[uops->num_ops - 1];
 
