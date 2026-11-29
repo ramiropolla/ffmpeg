@@ -1069,7 +1069,7 @@ static bool shuffle_int_type(SwsPixelType type)
  * constant. In addition to what solve_shuffle() supports, this allows:
  *  - clear values that are not a single repeated byte, and different clear
  *    values for different components (SwsShuffleMask.clear),
- *  - casts that widen integers (zero-extension),
+ *  - integer casts (zero-extension or truncation),
  *  - shifts by multiples of 8 bits,
  *  - several input and output planes (with SWS_UOP_FLAG_SHUFFLE_PLANES).
  */
@@ -1173,8 +1173,9 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
         case SWS_UOP_TO_U32: {
             const int to = uop->uop == SWS_UOP_TO_U8  ? 1 :
                            uop->uop == SWS_UOP_TO_U16 ? 2 : 4;
-            if (!shuffle_int_type(uop->type) || to < size)
-                return AVERROR(ENOTSUP); /* only zero-extension */
+            if (!shuffle_int_type(uop->type))
+                return AVERROR(ENOTSUP);
+            /* Narrowing keeps the low bytes, widening zero-extends */
             for (int i = 0; i < 4; i++) {
                 if (!SWS_COMP_TEST(uop->mask, i))
                     continue;
