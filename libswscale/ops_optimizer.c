@@ -1191,7 +1191,7 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
         case SWS_UOP_LSHIFT:
         case SWS_UOP_RSHIFT: {
             const int amount = par->shift.amount;
-            if (amount % 8 || amount >= 8 * size)
+            if (amount % 8)
                 return AVERROR(ENOTSUP);
             const int n = amount / 8;
             for (int i = 0; i < 4; i++) {
