@@ -1072,21 +1072,69 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
 {
     if (!uops->num_ops)
         return AVERROR(EINVAL);
-    const SwsUOp *read = &uops->ops[0];
-    const int read_elems = av_popcount(read->mask);
+    const SwsUOp *read  = &uops->ops[0];
+    const SwsUOp *write = &uops->ops[uops->num_ops - 1];
+
+    /* Check that the whole list can be turned into a shuffle */
     switch (read->uop) {
     case SWS_UOP_READ_PACKED:
     case SWS_UOP_READ_PLANAR:
-        if (read->mask != SWS_COMP_ELEMS(read_elems))
-             return AVERROR(ENOTSUP);
         break;
     default:
         return AVERROR(ENOTSUP);
     }
+
+    switch (write->uop) {
+    case SWS_UOP_WRITE_PACKED:
+    case SWS_UOP_WRITE_PLANAR:
+        break;
+    default:
+        return AVERROR(ENOTSUP);
+    }
+
+    for (int opidx = 1; opidx < uops->num_ops - 1; opidx++) {
+        const SwsUOp *uop = &uops->ops[opidx];
+        switch (uop->uop) {
+        case SWS_UOP_COPY:
+        case SWS_UOP_PERMUTE:
+        case SWS_UOP_SWAP_BYTES:
+        case SWS_UOP_CLEAR:
+        case SWS_UOP_EXPAND_PAIR:
+        case SWS_UOP_EXPAND_QUAD:
+            break;
+        case SWS_UOP_TO_U8:
+        case SWS_UOP_TO_U16:
+        case SWS_UOP_TO_U32:
+            if (uop->type == SWS_PIXEL_F32)
+                return AVERROR(ENOTSUP);
+            break;
+        case SWS_UOP_LSHIFT:
+        case SWS_UOP_RSHIFT:
+            if (uop->par.shift.amount % 8)
+                return AVERROR(ENOTSUP);
+            break;
+        default:
+            return AVERROR(ENOTSUP);
+        }
+    }
+
+    const int read_elems = av_popcount(read->mask);
     const bool read_planar = read->uop == SWS_UOP_READ_PLANAR;
     const int read_size = ff_sws_pixel_type_size(read->type);
     const int in_planes = read_planar ? read_elems : 1;
     const int in_pixel  = read_planar ? read_size : read_elems * read_size;
+
+    const int write_elems = av_popcount(write->mask);
+    const bool write_planar = write->uop == SWS_UOP_WRITE_PLANAR;
+    const int write_size  = ff_sws_pixel_type_size(write->type);
+    const int out_planes = write_planar ? write_elems : 1;
+    const int out_pixel  = write_planar ? write_size : write_elems * write_size;
+
+    const bool planes = in_planes > 1 || out_planes > 1;
+    if (planes && !(flags & SWS_UOP_FLAG_SHUFFLE_PLANES))
+        return AVERROR(ENOTSUP);
+
+    /* Track the bytes of each component through the list */
     ShuffleComp comp[4] = {0};
     for (int i = 0; i < 4; i++) {
         if (SWS_COMP_TEST(read->mask, i)) {
@@ -1098,7 +1146,7 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
         }
     }
 
-    for (int opidx = 1; opidx < uops->num_ops; opidx++) {
+    for (int opidx = 1; opidx < uops->num_ops - 1; opidx++) {
         const SwsUOp *uop = &uops->ops[opidx];
         const SwsUOpParams *par = &uop->par;
         const int size = ff_sws_pixel_type_size(uop->type);
@@ -1158,8 +1206,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
         case SWS_UOP_TO_U8:
         case SWS_UOP_TO_U16:
         case SWS_UOP_TO_U32: {
-            if (uop->type == SWS_PIXEL_F32)
-                return AVERROR(ENOTSUP);
             const int to = uop->uop == SWS_UOP_TO_U8  ? 1 :
                            uop->uop == SWS_UOP_TO_U16 ? 2 : 4;
             /* Narrowing keeps the low bytes, widening zero-extends */
@@ -1176,10 +1222,7 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
 
         case SWS_UOP_LSHIFT:
         case SWS_UOP_RSHIFT: {
-            const int amount = par->shift.amount;
-            if (amount % 8)
-                return AVERROR(ENOTSUP);
-            const int n = amount / 8;
+            const int n = par->shift.amount / 8;
             for (int i = 0; i < 4; i++) {
                 if (!SWS_COMP_TEST(uop->mask, i))
                     continue;
@@ -1194,77 +1237,59 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
             break;
         }
 
-        case SWS_UOP_WRITE_PLANAR:
-        case SWS_UOP_WRITE_PACKED: {
-            const int write_elems = av_popcount(uop->mask);
-            const int write_size  = ff_sws_pixel_type_size(uop->type);
-            const bool write_planar = uop->uop == SWS_UOP_WRITE_PLANAR;
-            const int out_planes = write_planar ? write_elems : 1;
-            const int out_pixel  = write_planar ? write_size : write_elems * write_size;
-            if (uop->mask != SWS_COMP_ELEMS(write_elems))
-                return AVERROR(ENOTSUP);
-
-            /**
-             * Expand to as many pixels as fit in the shuffle uop data mask.
-             * With several planes, a single pixel is described, so that the
-             * backend can choose any number of pixels per iteration.
-             */
-            const bool planes = in_planes > 1 || out_planes > 1;
-            if (planes && !(flags & SWS_UOP_FLAG_SHUFFLE_PLANES))
-                return AVERROR(ENOTSUP);
-            const int pixels = planes ? 1 : FFMIN(16 / (in_planes * in_pixel),
-                                                  16 / (out_planes * out_pixel));
-            if (!pixels)
-                return AVERROR(ENOTSUP);
-            const int rsize = pixels * in_pixel;  /* per plane */
-            const int wsize = pixels * out_pixel; /* per plane */
-
-            *out = (SwsUOp) {
-                .uop  = SWS_UOP_RW_SHUFFLE,
-                .type = SWS_PIXEL_U8,
-                .mask = SWS_COMP_ELEMS(1),
-            };
-            SwsShuffleUOp *spar = &out->par.shuffle;
-            SwsShuffleMask *data = &out->data.shuffle;
-            *spar = (SwsShuffleUOp) {
-                .read_size  = rsize,
-                .write_size = wsize,
-                .in_planes  = in_planes  > 1 ? in_planes  : 0,
-                .out_planes = out_planes > 1 ? out_planes : 0,
-            };
-            data->pixels = pixels;
-            for (int i = 0; i < FF_ARRAY_ELEMS(data->mask); i++) {
-                data->mask[i]  = 0;
-                data->clear[i] = 0;
-            }
-
-            for (int i = 0; i < write_elems; i++) {
-                const int plane  = write_planar ? i : 0;
-                const int offset = write_planar ? 0 : i * write_size;
-                for (int px = 0; px < pixels; px++) {
-                    for (int b = 0; b < write_size; b++) {
-                        const int pos = plane * wsize + px * out_pixel + offset + b;
-                        const int src = comp[i].src[b];
-                        if (src >= 0) {
-                            data->mask[pos] = (src >> 4) * rsize + px * in_pixel + (src & 15);
-                        } else {
-                            data->mask[pos]  = -1;
-                            data->clear[pos] = comp[i].val[b];
-                            if (comp[i].val[b])
-                                spar->clear_value = 1;
-                        }
-                    }
-                }
-            }
-            return 0;
-        }
-
         default:
-            return AVERROR(ENOTSUP);
+            av_unreachable("Unsupported uops are rejected above");
         }
     }
 
-    return AVERROR(EINVAL);
+    /**
+     * Expand to as many pixels as fit in the shuffle uop data mask.
+     * With several planes, a single pixel is described, so that the
+     * backend can choose any number of pixels per iteration.
+     */
+    const int pixels = planes ? 1 : FFMIN(16 / in_pixel, 16 / out_pixel);
+    const int rsize = pixels * in_pixel;  /* per plane */
+    const int wsize = pixels * out_pixel; /* per plane */
+
+    *out = (SwsUOp) {
+        .uop  = SWS_UOP_RW_SHUFFLE,
+        .type = SWS_PIXEL_U8,
+        .mask = SWS_COMP_ELEMS(1),
+    };
+    SwsShuffleUOp *spar = &out->par.shuffle;
+    SwsShuffleMask *data = &out->data.shuffle;
+    *spar = (SwsShuffleUOp) {
+        .read_size  = rsize,
+        .write_size = wsize,
+        .in_planes  = in_planes  > 1 ? in_planes  : 0,
+        .out_planes = out_planes > 1 ? out_planes : 0,
+    };
+    data->pixels = pixels;
+    for (int i = 0; i < FF_ARRAY_ELEMS(data->mask); i++) {
+        data->mask[i]  = 0;
+        data->clear[i] = 0;
+    }
+
+    for (int i = 0; i < write_elems; i++) {
+        const int plane  = write_planar ? i : 0;
+        const int offset = write_planar ? 0 : i * write_size;
+        for (int px = 0; px < pixels; px++) {
+            for (int b = 0; b < write_size; b++) {
+                const int pos = plane * wsize + px * out_pixel + offset + b;
+                const int src = comp[i].src[b];
+                if (src >= 0) {
+                    data->mask[pos] = (src >> 4) * rsize + px * in_pixel + (src & 15);
+                } else {
+                    data->mask[pos]  = -1;
+                    data->clear[pos] = comp[i].val[b];
+                    if (comp[i].val[b])
+                        spar->clear_value = 1;
+                }
+            }
+        }
+    }
+
+    return 0;
 }
 
 /* Only checks exact integer multiplications, with the same value for all
