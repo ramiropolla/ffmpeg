@@ -1088,9 +1088,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
     default:
         return AVERROR(ENOTSUP);
     }
-    if (!shuffle_int_type(read->type))
-        return AVERROR(ENOTSUP);
-
     const bool read_planar = read->uop == SWS_UOP_READ_PLANAR;
     const int read_size = ff_sws_pixel_type_size(read->type);
     const int in_planes = read_planar ? read_elems : 1;
@@ -1209,7 +1206,7 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
             const bool write_planar = uop->uop == SWS_UOP_WRITE_PLANAR;
             const int out_planes = write_planar ? write_elems : 1;
             const int out_pixel  = write_planar ? write_size : write_elems * write_size;
-            if (!shuffle_int_type(uop->type) || uop->mask != SWS_COMP_ELEMS(write_elems))
+            if (uop->mask != SWS_COMP_ELEMS(write_elems))
                 return AVERROR(ENOTSUP);
 
             /**
