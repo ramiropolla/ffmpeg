@@ -1057,11 +1057,6 @@ typedef struct ShuffleComp {
     uint8_t val[4];
 } ShuffleComp;
 
-static bool shuffle_int_type(SwsPixelType type)
-{
-    return type == SWS_PIXEL_U8 || type == SWS_PIXEL_U16 || type == SWS_PIXEL_U32;
-}
-
 /**
  * More complete version of solve_shuffle() for SWS_UOP_FLAG_SHUFFLE_EXT,
  * which tracks every byte of every component as either an input byte or a
@@ -1163,10 +1158,10 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
         case SWS_UOP_TO_U8:
         case SWS_UOP_TO_U16:
         case SWS_UOP_TO_U32: {
+            if (uop->type == SWS_PIXEL_F32)
+                return AVERROR(ENOTSUP);
             const int to = uop->uop == SWS_UOP_TO_U8  ? 1 :
                            uop->uop == SWS_UOP_TO_U16 ? 2 : 4;
-            if (!shuffle_int_type(uop->type))
-                return AVERROR(ENOTSUP);
             /* Narrowing keeps the low bytes, widening zero-extends */
             for (int i = 0; i < 4; i++) {
                 if (!SWS_COMP_TEST(uop->mask, i))
