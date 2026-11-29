@@ -1048,12 +1048,11 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
 
 /**
  * Byte-level description of a component for solve_shuffle_ext(): each of
- * its `size` bytes (in little-endian order) is either a byte of the input
- * pixel (`src` >= 0: byte `src & 15` of input plane `src >> 4`) or the
- * constant `val`.
+ * its bytes (as many as the size of the current pixel type, in little-endian
+ * order) is either a byte of the input pixel (`src` >= 0: byte `src & 15` of
+ * input plane `src >> 4`) or the constant `val`.
  */
 typedef struct ShuffleComp {
-    int size;
     int8_t src[4];
     uint8_t val[4];
 } ShuffleComp;
@@ -1098,7 +1097,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
     const int in_pixel  = read_planar ? read_size : read_elems * read_size;
     ShuffleComp comp[4] = {0};
     for (int i = 0; i < 4; i++) {
-        comp[i].size = read_size;
         if (SWS_COMP_TEST(read->mask, i)) {
             for (int b = 0; b < read_size; b++)
                 comp[i].src[b] = read_planar ? 16 * i + b : i * read_size + b;
@@ -1131,7 +1129,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
                 if (!SWS_COMP_TEST(uop->mask, i))
                     continue;
                 const ShuffleComp c = comp[i];
-                av_assert1(c.size == size);
                 for (int b = 0; b < size; b++) {
                     comp[i].src[b] = c.src[size - 1 - b];
                     comp[i].val[b] = c.val[size - 1 - b];
@@ -1145,7 +1142,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
                     continue;
                 /* The clear values are expanded to repeating 32-bit patterns */
                 const uint32_t val = uop->data.vec4[i].u32;
-                comp[i].size = size;
                 for (int b = 0; b < size; b++) {
                     comp[i].src[b] = -1;
                     comp[i].val[b] = val >> (8 * b);
@@ -1163,7 +1159,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
                     comp[i].src[b] = comp[i].src[0];
                     comp[i].val[b] = comp[i].val[0];
                 }
-                comp[i].size = n;
             }
             break;
         }
@@ -1183,7 +1178,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
                     comp[i].src[b] = -1;
                     comp[i].val[b] = 0;
                 }
-                comp[i].size = to;
             }
             break;
         }
@@ -1253,8 +1247,6 @@ static int solve_shuffle_ext(const SwsUOpList *const uops, SwsUOpFlags flags,
             }
 
             for (int i = 0; i < write_elems; i++) {
-                if (comp[i].size != write_size)
-                    return AVERROR(ENOTSUP);
                 const int plane  = write_planar ? i : 0;
                 const int offset = write_planar ? 0 : i * write_size;
                 for (int px = 0; px < pixels; px++) {
