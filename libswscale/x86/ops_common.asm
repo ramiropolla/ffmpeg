@@ -107,8 +107,9 @@ process_fn 4
 ; about when this works, refer to `solve_shuffle()` in ops_optimizer.c.
 ;
 ; This macro gets instantiated for every parameter combination of
-; SWS_UOP_RW_SHUFFLE, which embeds whether bytes get cleared to 0xff, and the
-; read and write sizes.
+; SWS_UOP_RW_SHUFFLE, which embeds whether cleared bytes need non-zero values,
+; and the read and write sizes. The clear values are stored right after the
+; shuffle mask.
 ;
 ; Since pshufb can't shuffle across lanes, we only call SSE4 versions for
 ; all shuffles that are not a clean multiple of 128 bits (e.g. rgb24 -> rgb0),
@@ -151,6 +152,7 @@ process_fn 4
 
 %assign LANE_ALIGNED (READ_SIZE == WRITE_SIZE && 16 % READ_SIZE == 0)
 %assign MAX_SIZE     (READ_SIZE > WRITE_SIZE ? READ_SIZE : WRITE_SIZE)
+%assign MASK_SIZE    (LANE_ALIGNED ? 16 : mmsize)
 
 ; Expand read/write sizes to the true number of groups, this matches
 ; logic on the C side in `translate_shuffle` / `ff_sws_shuffle_mask`
@@ -173,19 +175,17 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
     %else
             mova m0, [shuffleq]
     %endif
-    %if cpuflag(avx512)
-            vpmovb2m k1, m0 ; needed for vpblendmb / vpermb
-        %if !CLEAR
+    %if !LANE_ALIGNED && mmsize > 16
+            vpmovb2m k1, m0 ; needed for vpermb
             knotq k1, k1
-        %endif
     %endif
 
-            ; setup clear value register if needed
-    %if CLEAR ; clear-to-0 is implicitly handled by pshufb / vpermb
-        %if cpuflag(avx512)
-            vpternlogd m2, m2, m2, 0xff
+            ; setup clear values if needed
+    %if CLEAR ; pshufb / vpermb zero the cleared bytes before they get or'd
+        %if LANE_ALIGNED
+            VBROADCASTI128 m2, [shuffleq + MASK_SIZE]
         %else
-            pcmpeqb m2, m2
+            mova m2, [shuffleq + MASK_SIZE]
         %endif
     %endif
 
@@ -208,20 +208,12 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
             READ m1, [srcq + srcidxq]
     %if LANE_ALIGNED || mmsize == 16
             pshufb m1, m0
-    %elif !CLEAR
-            vpermb m1{k1}{z}, m0, m1
     %else
-            vpermb m1, m0, m1
+            vpermb m1{k1}{z}, m0, m1
     %endif
 
     %if CLEAR
-        %if cpuflag(avx512)
-            vpblendmb m1{k1}, m1, m2
-        %elif avx_enabled
-            vpblendvb m1, m1, m2, m0
-        %else
-            pblendvb m1, m2
-        %endif
+            por m1, m2
     %endif
 
             WRITE [dstq + dstidxq], m1
