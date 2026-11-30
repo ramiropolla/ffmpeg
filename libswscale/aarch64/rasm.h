@@ -263,6 +263,7 @@ typedef enum AArch64InsnId {
     AARCH64_INSN_MOVI,
     AARCH64_INSN_MUL,
     AARCH64_INSN_ORR,
+    AARCH64_INSN_PRFM,
     AARCH64_INSN_RET,
     AARCH64_INSN_REV16,
     AARCH64_INSN_REV32,
@@ -301,6 +302,7 @@ typedef enum AArch64OpType {
     AARCH64_OP_VEC,
     AARCH64_OP_BASE,
     AARCH64_OP_COND,
+    AARCH64_OP_PRFOP,
 
     AARCH64_OP_NB,
 } AArch64OpType;
@@ -564,6 +566,34 @@ static inline RasmOp a64cond_al(void) { return a64op_cond(AARCH64_COND_AL); }
 static inline RasmOp a64cond_nv(void) { return a64op_cond(AARCH64_COND_NV); }
 
 /*********************************************************************/
+/* AARCH64_OP_PRFOP */
+
+/* Prefetch operation: type (load, instruction, store), target cache
+ * level (1-3) and policy (keep or streaming), as encoded in PRFM. */
+#define AARCH64_PRF_PLD 0
+#define AARCH64_PRF_PLI 1
+#define AARCH64_PRF_PST 2
+
+#define AARCH64_PRF_KEEP 0
+#define AARCH64_PRF_STRM 1
+
+static inline RasmOp a64op_prfop(uint8_t type, uint8_t level, uint8_t policy)
+{
+    RasmOp op = rasm_op_new(AARCH64_OP_PRFOP);
+    op.u8[0] = type << 3 | (level - 1) << 1 | policy;
+    return op;
+}
+
+static inline uint8_t a64op_prfop_val(RasmOp op) { return op.u8[0]; }
+
+static inline RasmOp a64prf_pldl1keep(void) { return a64op_prfop(AARCH64_PRF_PLD, 1, AARCH64_PRF_KEEP); }
+static inline RasmOp a64prf_pldl1strm(void) { return a64op_prfop(AARCH64_PRF_PLD, 1, AARCH64_PRF_STRM); }
+static inline RasmOp a64prf_pldl2keep(void) { return a64op_prfop(AARCH64_PRF_PLD, 2, AARCH64_PRF_KEEP); }
+static inline RasmOp a64prf_pldl2strm(void) { return a64op_prfop(AARCH64_PRF_PLD, 2, AARCH64_PRF_STRM); }
+static inline RasmOp a64prf_pstl1keep(void) { return a64op_prfop(AARCH64_PRF_PST, 1, AARCH64_PRF_KEEP); }
+static inline RasmOp a64prf_pstl1strm(void) { return a64op_prfop(AARCH64_PRF_PST, 1, AARCH64_PRF_STRM); }
+
+/*********************************************************************/
 /* Helpers to add instructions. */
 
 #define i_none(rctx                      ) rasm_add_insn(rctx, AARCH64_INSN_NONE,   OPN, OPN, OPN, OPN)
@@ -601,6 +631,7 @@ static inline RasmOp a64cond_nv(void) { return a64op_cond(AARCH64_COND_NV); }
 #define i_movi(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_MOVI,   op0, op1, OPN, OPN)
 #define i_mul(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_MUL,    op0, op1, op2, OPN)
 #define i_orr(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_ORR,    op0, op1, op2, OPN)
+#define i_prfm(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_PRFM,   op0, op1, OPN, OPN)
 #define i_ret(rctx                       ) rasm_add_insn(rctx, AARCH64_INSN_RET,    OPN, OPN, OPN, OPN)
 #define i_rev16(rctx,  op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_REV16,  op0, op1, OPN, OPN)
 #define i_rev32(rctx,  op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_REV32,  op0, op1, OPN, OPN)
