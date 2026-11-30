@@ -230,6 +230,7 @@ typedef struct SwsShuffleUOp {
 
 typedef struct SwsShuffleMask {
     int8_t mask[16];    /* shuffle index mask, or -1 to clear bytes */
+    uint8_t clear[16];  /* values for bytes with a negative mask index */
     uint8_t pixels;     /* number of pixels per iteration */
 } SwsShuffleMask;
 
@@ -398,13 +399,15 @@ int ff_sws_ops_translate(SwsContext *ctx, const SwsOpList *ops,
  *
  * @param uop         An operation of type SWS_UOP_RW_SHUFFLE.
  * @param shuffle     The output shuffle index mask (or -1 to clear bytes).
- * @param size        The maximum size (in bytes) of the output shuffle mask.
+ * @param clear       The output clear values, for bytes with a negative index.
+ * @param size        The maximum size (in bytes) of each output array.
  *
  * @return the number of groups on success, or a negative error code.
  *
  * @note The shuffle mask is already pre-expanded to fill up to 16 bytes,
  *       so this is only needed for larger shuffle instructions (e.g. vpermb).
  */
-int ff_sws_shuffle_mask(const SwsUOp *uop, int8_t shuffle[], int size);
+int ff_sws_shuffle_mask(const SwsUOp *uop, int8_t shuffle[], uint8_t clear[],
+                        int size);
 
 #endif

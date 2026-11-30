@@ -591,13 +591,14 @@ static int translate_shuffle(const SwsUOp *uop, int mmsize, SwsCompiledOp *out)
     if (!lane_aligned && !EXTERNAL_AVX512ICL(av_get_cpu_flags()))
         mmsize = 16;
 
-    /* Generate the shuffle mask */
+    /* Generate the shuffle mask, followed by the clear values */
     const int mask_size = lane_aligned ? 16 : mmsize;
-    int8_t *mask = av_malloc(mask_size);
+    int8_t *mask = av_malloc(2 * mask_size);
     if (!mask)
         return AVERROR(ENOMEM);
+    uint8_t *clear = (uint8_t *) mask + mask_size;
 
-    const int groups = ff_sws_shuffle_mask(uop, mask, mask_size);
+    const int groups = ff_sws_shuffle_mask(uop, mask, clear, mask_size);
     if (groups < 0) {
         av_free(mask);
         return groups;
