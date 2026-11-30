@@ -107,7 +107,8 @@ process_fn 4
 ; about when this works, refer to `solve_shuffle()` in ops_optimizer.c.
 ;
 ; This macro gets instantiated for every parameter combination of
-; SWS_UOP_RW_SHUFFLE, which embeds the clear value and read and write sizes.
+; SWS_UOP_RW_SHUFFLE, which embeds whether bytes get cleared to 0xff, and the
+; read and write sizes.
 ;
 ; Since pshufb can't shuffle across lanes, we only call SSE4 versions for
 ; all shuffles that are not a clean multiple of 128 bits (e.g. rgb24 -> rgb0),
@@ -144,7 +145,7 @@ process_fn 4
 %endmacro
 
 %macro RW_SHUFFLE 3
-%assign CLEAR_VALUE %1
+%assign CLEAR       %1
 %assign READ_SIZE   %2
 %assign WRITE_SIZE  %3
 
@@ -174,22 +175,18 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
     %endif
     %if cpuflag(avx512)
             vpmovb2m k1, m0 ; needed for vpblendmb / vpermb
-        %if CLEAR_VALUE == 0
+        %if !CLEAR
             knotq k1, k1
         %endif
     %endif
 
             ; setup clear value register if needed
-    %if CLEAR_VALUE == 0xFF
+    %if CLEAR ; clear-to-0 is implicitly handled by pshufb / vpermb
         %if cpuflag(avx512)
             vpternlogd m2, m2, m2, 0xff
         %else
             pcmpeqb m2, m2
         %endif
-    %elif CLEAR_VALUE != 0 ; clear-to-0 is implicitly handled by pshufb / vpermb
-            mov shuffled, CLEAR_VALUE * 0x1010101
-            movd xm2, shuffled
-            VPBROADCASTD m2, xm2
     %endif
 
             ; setup loop bounds and variables
@@ -211,13 +208,13 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
             READ m1, [srcq + srcidxq]
     %if LANE_ALIGNED || mmsize == 16
             pshufb m1, m0
-    %elif CLEAR_VALUE == 0
+    %elif !CLEAR
             vpermb m1{k1}{z}, m0, m1
     %else
             vpermb m1, m0, m1
     %endif
 
-    %if CLEAR_VALUE != 0
+    %if CLEAR
         %if cpuflag(avx512)
             vpblendmb m1{k1}, m1, m2
         %elif avx_enabled

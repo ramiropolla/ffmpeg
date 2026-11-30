@@ -73,9 +73,9 @@ static void print_params(AVBPrint *bp, const SwsUOp *uop, bool designated)
         FMT("par.filter.type", "%s", pixel_types[par->filter.type].full);
         break;
     case SWS_UOP_RW_SHUFFLE:
-        FMT("par.shuffle.clear_value", "0x%x", par->shuffle.clear_value);
-        FMT("par.shuffle.read_size",   "%u",   par->shuffle.read_size);
-        FMT("par.shuffle.write_size",  "%u",   par->shuffle.write_size);
+        FMT("par.shuffle.clear",      "%u", par->shuffle.clear);
+        FMT("par.shuffle.read_size",  "%u", par->shuffle.read_size);
+        FMT("par.shuffle.write_size", "%u", par->shuffle.write_size);
         break;
     case SWS_UOP_LSHIFT:
     case SWS_UOP_RSHIFT:
