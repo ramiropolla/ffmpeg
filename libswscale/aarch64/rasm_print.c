@@ -222,6 +222,20 @@ static void print_op_cond(AVBPrint *bp, RasmOp op)
 }
 
 /*********************************************************************/
+/* AARCH64_OP_PRFOP */
+
+static void print_op_prfop(AVBPrint *bp, RasmOp op)
+{
+    static const char type_names[3][4] = { "pld", "pli", "pst" };
+    const uint8_t val    = a64op_prfop_val(op);
+    const uint8_t type   = val >> 3;
+    const uint8_t level  = ((val >> 1) & 3) + 1;
+    const uint8_t policy = val & 1;
+    av_assert0(type < 3 && level <= 3);
+    av_bprintf(bp, "%sl%d%s", type_names[type], level, policy ? "strm" : "keep");
+}
+
+/*********************************************************************/
 /* Instruction operands */
 
 static void print_op(const RasmContext *rctx,
@@ -246,6 +260,9 @@ static void print_op(const RasmContext *rctx,
         break;
     case AARCH64_OP_COND:
         print_op_cond(bp, op);
+        break;
+    case AARCH64_OP_PRFOP:
+        print_op_prfop(bp, op);
         break;
     default:
         av_assert0(0);
@@ -289,6 +306,7 @@ static const char insn_names[AARCH64_INSN_NB][8] = {
     [AARCH64_INSN_MOVI  ] = "movi",
     [AARCH64_INSN_MUL   ] = "mul",
     [AARCH64_INSN_ORR   ] = "orr",
+    [AARCH64_INSN_PRFM  ] = "prfm",
     [AARCH64_INSN_RET   ] = "ret",
     [AARCH64_INSN_REV16 ] = "rev16",
     [AARCH64_INSN_REV32 ] = "rev32",
