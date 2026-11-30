@@ -781,6 +781,20 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64OpEntry *entry)
 
     /* Shuffle one block. */
     rasm_set_current_node(r, s->loop);
+
+    /**
+     * On out-of-order cores, prefetch the input when each iteration reads at
+     * least a whole cache line. When the output streams to DRAM, the loop is
+     * fast enough to issue its loads ahead of the hardware prefetcher
+     * (measured on Cortex-A76). Kernels that read less would prefetch each
+     * line more than once, which costs more than it gains in cache.
+     */
+    if (!p->inorder && l.in_bytes >= 64) {
+        for (int i = 0; i < l.in_bytes; i += 64) {
+            i_prfm(r, a64prf_pldl1strm(), a64op_off(s->in[0], SHUFFLE_PRFM_DIST + i));
+            CMTF("prefetch input + %d", SHUFFLE_PRFM_DIST + i);
+        }
+    }
     shuffle_load(s, p->inorder, s->in[0], vin, l.num_in, l.in_bytes);
     CMTF("read %d bytes", l.in_bytes);
 
