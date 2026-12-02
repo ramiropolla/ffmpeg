@@ -505,7 +505,7 @@ IF W,   mulps mw2, m10
         vbroadcastss %1, [implq + SwsOpImpl.priv + %2 * BYTES]
 %endmacro
 
-%macro MUL_OP 0
+%macro MUL_OP 4
 %assign PRIV_SIZE BYTES
         vbroadcastss m8, [implq + SwsOpImpl.priv]
         LOAD_CONT tmp0q
