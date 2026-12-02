@@ -180,16 +180,12 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
     %endif
 
             ; setup clear value register if needed
-    %if CLEAR_VALUE == 0xFF
+    %if CLEAR_VALUE != 0 ; clear-to-0 is implicitly handled by pshufb / vpermb
         %if cpuflag(avx512)
             vpternlogd m2, m2, m2, 0xff
         %else
             pcmpeqb m2, m2
         %endif
-    %elif CLEAR_VALUE != 0 ; clear-to-0 is implicitly handled by pshufb / vpermb
-            mov shuffled, CLEAR_VALUE * 0x1010101
-            movd xm2, shuffled
-            VPBROADCASTD m2, xm2
     %endif
 
             ; setup loop bounds and variables
