@@ -71,8 +71,10 @@ void ff_sws_uop_name(const SwsUOp *op, char buf[SWS_UOP_NAME_MAX])
         av_bprintf(&bp, "_%s", ff_sws_pixel_type_name(par->filter.type));
         break;
     case SWS_UOP_RW_SHUFFLE:
-        av_bprintf(&bp, "_%x_%u_%u", par->shuffle.clear_value,
+        av_bprintf(&bp, "_%u_%u",
                    par->shuffle.read_size, par->shuffle.write_size);
+        if (par->shuffle.clear)
+            av_bprintf(&bp, "_clear");
         break;
     case SWS_UOP_LSHIFT:
     case SWS_UOP_RSHIFT:
