@@ -83,17 +83,31 @@ static inline int linear_vreg_nelems(SwsPixelType type)
     return 16 / ff_sws_pixel_type_size(type);
 }
 
-/* Compute number of vector registers needed to store all coefficients. */
+/**
+ * Compute number of vector registers needed to store all coefficients,
+ * excluding the offsets.
+ */
 static inline int linear_num_vregs(const SwsAArch64OpImplParams *params)
 {
     int count = 0;
     LOOP_MASK(params, i) {
-        for (int j = 0; j < 5; j++)
+        for (int j = 0; j < 4; j++)
             if (!(params->par.lin.zero & SWS_MASK(i, j)))
                 count++;
     }
     const int nelems = linear_vreg_nelems(params->type);
     return (count + nelems - 1) / nelems;
+}
+
+/* Number of rows with an offset. */
+static inline int linear_num_offsets(const SwsAArch64OpImplParams *params)
+{
+    int count = 0;
+    LOOP_MASK(params, i) {
+        if (!(params->par.lin.zero & SWS_MASK_OFF(i)))
+            count++;
+    }
+    return count;
 }
 
 /* Multiplication instructions have by-element variants for some types. */
@@ -352,7 +366,8 @@ static inline int aarch64_priv_size(const SwsAArch64OpImplParams *params)
         return 16 * ff_sws_vec4_count(&params->par.vec4, params->mask);
     case SWS_UOP_LINEAR:
     case SWS_UOP_LINEAR_FMA:
-        return 16 * linear_num_vregs(params); /* packed coefficients */
+        /* packed coefficients, then one broadcast vector per offset */
+        return 16 * (linear_num_vregs(params) + linear_num_offsets(params));
     case SWS_UOP_DITHER:
         return 8; /* pointer */
     default:
