@@ -361,6 +361,14 @@ static int const_pixel(SPICtx *spi, const SPIRVIDs *id, SwsPixelType type,
     return 0;
 }
 
+static int const_vec4_comp(SPICtx *spi, const SPIRVIDs *id, const SwsUOp *uop,
+                           int i)
+{
+    if (SWS_COMP_TEST(uop->par.vec4.zero, i))
+        return const_zero(id, uop->type);
+    return const_pixel(spi, id, uop->type, uop->data.vec4[uop->par.vec4.indices[i]]);
+}
+
 static int const_splat(SPICtx *spi, const SPIRVIDs *id, SwsPixelType type,
                        SwsPixel px)
 {
@@ -883,7 +891,7 @@ static int emit_clamp(SPICtx *spi, SPIRVIDs *id, const SwsUOp *uop, int *data)
     for (int i = 0; i < 4; i++) {
         if (!SWS_COMP_TEST(uop->mask, i))
             continue;
-        int lim = const_pixel(spi, id, type, uop->data.vec4[i]);
+        int lim = const_vec4_comp(spi, id, uop, i);
         int tmp = spi_OpCompositeExtract(spi, type_s, *data, i);
         if (uop->uop == SWS_UOP_MIN)
             tmp = emit_min(spi, id, type, type_s, tmp, lim);
@@ -1193,7 +1201,7 @@ static int emit_shader(SwsContext *sws, VulkanPriv *p, FFVulkanOpsCtx *s,
             for (int i = 0; i < 4; i++) {
                 if (!SWS_COMP_TEST(uop->mask, i))
                     continue;
-                arg[i] = const_pixel(spi, id, uop->type, uop->data.vec4[i]);
+                arg[i] = const_vec4_comp(spi, id, uop, i);
             }
 
             int arg_v = spi_OpConstantComposite(spi, type_v, arg[0], arg[1], arg[2], arg[3]);
@@ -1293,7 +1301,7 @@ static int compile_ops_spirv(SwsContext *sws, const SwsOpList *ops,
         goto fail;
     }
 
-    err = ff_sws_ops_translate(sws, ops, 0, uops);
+    err = ff_sws_ops_translate(sws, ops, SWS_UOP_FLAG_VEC4, uops);
     if (err < 0)
         goto fail;
 
