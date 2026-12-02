@@ -203,7 +203,6 @@ static void asmgen_setup_unpack(SwsAArch64Context *s, const SwsAArch64OpImplPara
     uint32_t mask_val[4] = { 0 };
 
     /* Generate masks. */
-    rasm_add_comment(r, "generate masks");
     LOOP_MASK(p, i) {
         uint32_t val = (1u << p->par.pack.pattern[i]) - 1;
         for (int j = 0; j < 4; j++) {
@@ -225,6 +224,7 @@ static void asmgen_setup_unpack(SwsAArch64Context *s, const SwsAArch64OpImplPara
                 const int shift = (val > 0xffff) ? 16 : 8;
                 i_movis(r, vmask[i], IMM(val >> shift), a64op_msl(shift));
             }
+            CMTF("vmask%u = 0x%x;", p->par.pack.pattern[i], val);
             mask_val[i] = val;
             vmask[i] = v_16b(vmask[i]);
         }
