@@ -885,7 +885,8 @@ int ff_sws_op_list_split_planes(SwsOpList *ops1, SwsOpList **out_ops2, SwsCompMa
     return 0;
 }
 
-int ff_sws_shuffle_mask(const SwsUOp *uop, int8_t shuffle[], int size)
+int ff_sws_shuffle_mask(const SwsUOp *uop, int8_t shuffle[], uint8_t clear[],
+                        int size)
 {
     const SwsShuffleUOp *par = &uop->par.shuffle;
     av_assert1(uop->uop == SWS_UOP_RW_SHUFFLE);
@@ -897,12 +898,14 @@ int ff_sws_shuffle_mask(const SwsUOp *uop, int8_t shuffle[], int size)
         return AVERROR(EINVAL);
 
     memset(shuffle, 0, size);
+    memset(clear, 0, size);
     for (int n = 0; n < num_groups; n++) {
         const int base_in  = n * par->read_size;
         const int base_out = n * par->write_size;
         for (int i = 0; i < par->write_size; i++) {
             const int8_t idx = uop->data.shuffle.mask[i];
             shuffle[base_out + i] = idx + (idx >= 0) * base_in;
+            clear[base_out + i]   = uop->data.shuffle.clear[i];
         }
     }
 
@@ -1019,17 +1022,23 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
             data->pixels = 1;
             for (int i = 0; i < write_elems; i++) {
                 const int offset = i * write_size;
-                for (int b = 0; b < write_size; b++)
-                    data->mask[offset + b] = mask[i] >> (b * 8);
+                for (int b = 0; b < write_size; b++) {
+                    const int8_t idx = mask[i] >> (b * 8);
+                    data->mask[offset + b]  = idx;
+                    data->clear[offset + b] = idx < 0 ? clear_val : 0;
+                }
             }
 
             /* Expand as many times as needed to round up to the size of the
              * shuffle uop data mask */
-            int8_t tmp[FF_ARRAY_ELEMS(data->mask)];
-            const int num_groups = ff_sws_shuffle_mask(out, tmp, sizeof(tmp));
+            int8_t tmp_mask[FF_ARRAY_ELEMS(data->mask)];
+            uint8_t tmp_clear[FF_ARRAY_ELEMS(data->clear)];
+            const int num_groups = ff_sws_shuffle_mask(out, tmp_mask, tmp_clear,
+                                                       sizeof(tmp_mask));
             if (num_groups < 0)
                 return num_groups;
-            memcpy(data->mask, tmp, sizeof(tmp));
+            memcpy(data->mask,  tmp_mask,  sizeof(tmp_mask));
+            memcpy(data->clear, tmp_clear, sizeof(tmp_clear));
             par->read_size  *= num_groups;
             par->write_size *= num_groups;
             data->pixels = num_groups;
