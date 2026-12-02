@@ -735,7 +735,7 @@ IF Z,   packuswb %3, m10
 IF W,   packuswb %4, m11
 %endmacro
 
-%macro MUL_OP 0
+%macro MUL_OP 5
 %if BITS == 8
     %assign PRIV_SIZE 4 ; packed as dword
 %else
