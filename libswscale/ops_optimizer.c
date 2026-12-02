@@ -1015,7 +1015,7 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
             *par = (SwsShuffleUOp) {
                 .read_size   = read_elems * read_size,
                 .write_size  = write_elems * write_size,
-                .clear_value = clear_val >= 0 ? clear_val : 0,
+                .clear       = clear_val > 0,
             };
 
             /* Generate baseline shuffle for a single pixel */
