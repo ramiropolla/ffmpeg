@@ -71,26 +71,30 @@ static int aarch64_setup_linear(const SwsAArch64OpImplParams *p,
                                 const SwsUOp *uop, SwsImplResult *res)
 {
     /**
-     * Compute number of full vector registers needed to pack all non-zero
-     * coefficients.
+     * Compute number of full vector registers needed to pack all
+     * coefficients used as multiplication operands.
      */
     const int num_vregs = linear_num_vregs(p);
     av_assert0(num_vregs <= 4);
     uint8_t coeffs[4 * 16] = { 0 };
 
     /**
-     * Copy non-zero coefficients, packed in sequential order, followed by
+     * Copy the coefficients used as multiplication operands, packed in
+     * sequential order (each one filling 16 / nelems bytes), followed by
      * the offsets, each broadcast to a full vector register. The same order
      * must be followed in asmgen_op_linear().
      */
+    const uint32_t coeff_mask = linear_coeff_mask(p);
+    const int nelems = linear_vreg_nelems(p->type);
     int i_coeff = 0;
     const int size = ff_sws_pixel_type_size(p->type);
     LOOP_MASK(p, i) {
         for (int j = 0; j < 4; j++) {
-            if (!(p->par.lin.zero & SWS_MASK(i, j))) {
-                memcpy(&coeffs[i_coeff++ * size],
-                       &uop->data.mat4x5[i][j], size);
-            }
+            if (!(coeff_mask & SWS_MASK(i, j)))
+                continue;
+            uint8_t *dst = &coeffs[i_coeff++ * 16 / nelems];
+            for (int k = 0; k < 16 / nelems; k += size)
+                memcpy(&dst[k], &uop->data.mat4x5[i][j], size);
         }
     }
 

@@ -77,24 +77,47 @@ typedef struct SwsAArch64OpImplParams {
 #define LOOP_MASK(p, idx) LOOP(p->mask, idx)
 #define LOOP_MASK_BWD(p, idx) LOOP_BWD(p->mask, idx)
 
-/* Number of elements in each linear coefficient vector register. */
+/**
+ * Number of elements in each linear coefficient vector register.
+ * Integer multiplication by element does not exist for 8-bit elements, so
+ * u8 coefficients are stored broadcast, one per vector register.
+ */
 static inline int linear_vreg_nelems(SwsPixelType type)
 {
-    return 16 / ff_sws_pixel_type_size(type);
+    return type == SWS_PIXEL_U8 ? 1 : 16 / ff_sws_pixel_type_size(type);
 }
 
 /**
- * Compute number of vector registers needed to store all coefficients,
- * excluding the offsets.
+ * Mask of the linear coefficients used as multiplication operands. This
+ * excludes the offsets, the first coefficient of a row without an offset
+ * if it is one (a move), and the coefficients equal to one in the
+ * fmul+fadd path (an addition).
+ */
+static inline uint32_t linear_coeff_mask(const SwsAArch64OpImplParams *params)
+{
+    const SwsLinearUOp *lin = &params->par.lin;
+    const bool fadd = params->uop == SWS_UOP_LINEAR && params->type == SWS_PIXEL_F32;
+    uint32_t mask = 0;
+    LOOP_MASK(params, i) {
+        bool first = !!(lin->zero & SWS_MASK_OFF(i));
+        for (int j = 0; j < 4; j++) {
+            if (lin->zero & SWS_MASK(i, j))
+                continue;
+            if (!((lin->one & SWS_MASK(i, j)) && (first || fadd)))
+                mask |= SWS_MASK(i, j);
+            first = false;
+        }
+    }
+    return mask;
+}
+
+/**
+ * Compute number of vector registers needed to store the coefficients
+ * used as multiplication operands.
  */
 static inline int linear_num_vregs(const SwsAArch64OpImplParams *params)
 {
-    int count = 0;
-    LOOP_MASK(params, i) {
-        for (int j = 0; j < 4; j++)
-            if (!(params->par.lin.zero & SWS_MASK(i, j)))
-                count++;
-    }
+    const int count = av_popcount(linear_coeff_mask(params));
     const int nelems = linear_vreg_nelems(params->type);
     return (count + nelems - 1) / nelems;
 }
