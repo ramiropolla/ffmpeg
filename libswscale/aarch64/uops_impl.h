@@ -82,6 +82,19 @@ static inline int linear_num_vregs(const SwsAArch64UOpImplParams *params)
     return (count + nelems - 1) / nelems;
 }
 
+/* Multiplication instructions have by-element variants for some types. */
+static inline bool mul_by_element(SwsPixelType type)
+{
+    switch (type) {
+    case SWS_PIXEL_U16:
+    case SWS_PIXEL_U32:
+    case SWS_PIXEL_F32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /**
  * Number of bytes of private data consumed by each kernel; must match what
  * aarch64_setup() packs.
