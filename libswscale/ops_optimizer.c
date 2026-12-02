@@ -992,6 +992,41 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
             }
             break;
 
+        case SWS_UOP_TO_U8:
+        case SWS_UOP_TO_U16:
+        case SWS_UOP_TO_U32: {
+            if (uop->type == SWS_PIXEL_F32)
+                return AVERROR(ENOTSUP);
+            const int size = ff_sws_pixel_type_size(uop->type);
+            const uint32_t type_mask = UINT32_MAX >> (8 * (4 - size));
+            for (int i = 0; i < 4; i++) {
+                mask[i] |= ~type_mask;
+                clear[i] &= type_mask;
+            }
+            break;
+        }
+
+        case SWS_UOP_LSHIFT:
+        case SWS_UOP_RSHIFT: {
+            const int size = ff_sws_pixel_type_size(uop->type);
+            const int amount = par->shift.amount;
+            if (amount & 7)
+                return AVERROR(ENOTSUP);
+            const uint32_t type_mask = UINT32_MAX >> (8 * (4 - size));
+            for (int i = 0; i < 4; i++) {
+                if (!SWS_COMP_TEST(uop->mask, i))
+                    continue;
+                if (uop->uop == SWS_UOP_LSHIFT) {
+                    mask[i] = ((mask[i] & type_mask) << amount) | ~(type_mask << amount);
+                    clear[i] = (clear[i] & type_mask) << amount;
+                } else {
+                    mask[i] = ((mask[i] & type_mask) >> amount) | ~(type_mask >> amount);
+                    clear[i] = (clear[i] & type_mask) >> amount;
+                }
+            }
+            break;
+        }
+
         case SWS_UOP_WRITE_PLANAR:
             if (uop->mask != SWS_COMP_ELEMS(1))
                 return AVERROR(ENOTSUP);
