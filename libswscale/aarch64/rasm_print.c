@@ -236,6 +236,17 @@ static void print_op_prfop(AVBPrint *bp, RasmOp op)
 }
 
 /*********************************************************************/
+/* AARCH64_OP_SHIFT */
+
+static void print_op_shift(AVBPrint *bp, RasmOp op)
+{
+    static const char type_names[2][4] = { "lsl", "msl" };
+    const uint8_t type = a64op_shift_type(op);
+    av_assert0(type < 2);
+    av_bprintf(bp, "%s #%d", type_names[type], a64op_shift_amount(op));
+}
+
+/*********************************************************************/
 /* Instruction operands */
 
 static void print_op(const RasmContext *rctx,
@@ -263,6 +274,9 @@ static void print_op(const RasmContext *rctx,
         break;
     case AARCH64_OP_PRFOP:
         print_op_prfop(bp, op);
+        break;
+    case AARCH64_OP_SHIFT:
+        print_op_shift(bp, op);
         break;
     default:
         av_assert0(0);

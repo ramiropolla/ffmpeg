@@ -316,6 +316,7 @@ typedef enum AArch64OpType {
     AARCH64_OP_BASE,
     AARCH64_OP_COND,
     AARCH64_OP_PRFOP,
+    AARCH64_OP_SHIFT,
 
     AARCH64_OP_NB,
 } AArch64OpType;
@@ -580,6 +581,27 @@ static inline RasmOp a64prf_pstl1keep(void) { return a64op_prfop(AARCH64_PRF_PST
 static inline RasmOp a64prf_pstl1strm(void) { return a64op_prfop(AARCH64_PRF_PST, 1, AARCH64_PRF_STRM); }
 
 /*********************************************************************/
+/* AARCH64_OP_SHIFT */
+
+/* Shift applied to an immediate: lsl shifts in zeros, msl shifts in ones. */
+#define AARCH64_SHIFT_LSL 0
+#define AARCH64_SHIFT_MSL 1
+
+static inline RasmOp a64op_shift(uint8_t type, uint8_t amount)
+{
+    RasmOp op = rasm_op_new(AARCH64_OP_SHIFT);
+    op.u8[0] = type;
+    op.u8[1] = amount;
+    return op;
+}
+
+static inline uint8_t a64op_shift_type  (RasmOp op) { return op.u8[0]; }
+static inline uint8_t a64op_shift_amount(RasmOp op) { return op.u8[1]; }
+
+static inline RasmOp a64op_lsl(uint8_t amount) { return a64op_shift(AARCH64_SHIFT_LSL, amount); }
+static inline RasmOp a64op_msl(uint8_t amount) { return a64op_shift(AARCH64_SHIFT_MSL, amount); }
+
+/*********************************************************************/
 /* Helpers to add instructions. */
 
 #define i_none(rctx                      ) rasm_add_insn(rctx, AARCH64_INSN_NONE,   OPN, OPN, OPN, OPN)
@@ -615,6 +637,7 @@ static inline RasmOp a64prf_pstl1strm(void) { return a64op_prfop(AARCH64_PRF_PST
 #define i_mla(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_MLA,    op0, op1, op2, OPN)
 #define i_mov(rctx,    op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_MOV,    op0, op1, OPN, OPN)
 #define i_movi(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_MOVI,   op0, op1, OPN, OPN)
+#define i_movis(rctx,  op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_MOVI,   op0, op1, op2, OPN)
 #define i_mul(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_MUL,    op0, op1, op2, OPN)
 #define i_orr(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_ORR,    op0, op1, op2, OPN)
 #define i_prfm(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_PRFM,   op0, op1, OPN, OPN)
