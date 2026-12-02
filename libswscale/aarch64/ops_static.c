@@ -255,6 +255,19 @@ static void asmgen_setup_clear(SwsAArch64Context *s, const SwsAArch64OpImplParam
     }
 }
 
+/**
+ * The second source register in the 16-bit by-element variants of multiplication
+ * instructions is restricted to v0-v15, so we update vk to that range.
+ */
+static void setup_by_element_vk(SwsAArch64Context *s, const SwsAArch64OpImplParams *p,
+                                SwsAArch64OpRegs *regs, int num_vregs)
+{
+    if (p->type != SWS_PIXEL_U16)
+        return;
+    av_assert0(num_vregs <= 1);
+    regs->vk[0] = a64op_make_vec(8, s->el_count, s->el_size);
+}
+
 static void asmgen_setup_vec4(SwsAArch64Context *s, const SwsAArch64OpImplParams *p,
                               SwsAArch64OpRegs *regs, const char *name)
 {
@@ -330,6 +343,7 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
 
     /* Preload coefficients from impl->priv. */
     const int num_vregs = linear_num_vregs(p);
+    setup_by_element_vk(s, p, regs, num_vregs);
     av_assert0(num_vregs <= 4);
     load_regs(s, num_vregs, s->vec_size,
               "vcoeff", vc,
@@ -337,14 +351,13 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
     asmgen_set_load_cont_node(s);
 
     /**
-     * Integer mul/mla by element does not exist for 8-bit elements, and
-     * requires the element register to be in v0-v15 for 16-bit elements.
-     * For these types, the coefficients used as multiplication operands
+     * Integer mul/mla by element does not exist for 8-bit elements.
+     * For this type, the coefficients used as multiplication operands
      * are broadcast into full temp vectors instead. Temp vectors 8-11
      * are otherwise only used by the floating-point fmul+fadd path, so
      * they are free for integer types.
      */
-    const bool dup_coeffs = (p->type == SWS_PIXEL_U8 || p->type == SWS_PIXEL_U16);
+    const bool dup_coeffs = !mul_by_element(p->type);
     const int nelems = linear_vreg_nelems(p->type);
     RasmOp *vint = &vt[8];
     int i_vint = 0;
@@ -546,6 +559,7 @@ static void asmgen_process_cps(SwsAArch64Context *s, SwsCompMask mask)
 
     s->extra_regs_count = 0;
     s->extra_regs[s->extra_regs_count++] = a64op_lr();
+    s->extra_regs[s->extra_regs_count++] = a64op_vecd(8);
 
     asmgen_process(s, mask, mask);
 
