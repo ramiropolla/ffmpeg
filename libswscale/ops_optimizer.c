@@ -912,19 +912,6 @@ int ff_sws_shuffle_mask(const SwsUOp *uop, int8_t shuffle[], uint8_t clear[],
     return num_groups;
 }
 
-static bool pixel_is_repeating(SwsPixelType type, SwsPixel val)
-{
-    switch (ff_sws_pixel_type_size(type)) {
-    case 1: return true;
-    case 2: return val.u16 == val.u8 * 0x101ul;
-    case 4: return val.u32 == val.u8 * 0x1010101ul;
-    default: break;
-    }
-
-    av_unreachable("Invalid pixel type!");
-    return false;
-}
-
 static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
 {
     if (!uops->num_ops)
@@ -992,11 +979,8 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
             for (int i = 0; i < 4; i++) {
                 if (!SWS_COMP_TEST(uop->mask, i))
                     continue;
-                SwsPixel val = uop->data.vec4[i];
-                if (!pixel_is_repeating(uop->type, val))
-                    return AVERROR(ENOTSUP); /* would require different bytes */
                 mask[i] = 0xFFFFFFFFul; /* (uint8_t[4]) { -1, -1, -1, -1 } */
-                clear[i] = val.u32;
+                clear[i] = uop->data.vec4[i].u32;
             }
             break;
 
