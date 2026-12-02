@@ -943,7 +943,7 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
 
     const int read_size = ff_sws_pixel_type_size(read->type);
     uint32_t mask[4] = {0};
-    int clear_val = -1;
+    uint32_t clear[4] = {0};
     int read_elems = 0;
     for (int i = 0; i < 4; i++) {
         if (SWS_COMP_TEST(read->mask, i)) {
@@ -958,13 +958,17 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
         switch (uop->uop) {
         case SWS_UOP_COPY:
         case SWS_UOP_PERMUTE: {
-            uint32_t tmp;
+            uint32_t tmp_mask;
+            uint32_t tmp_clear;
             for (int i = 0; i < par->move.num_moves; i++) {
                 const int dst_idx = par->move.dst[i];
                 const int src_idx = par->move.src[i];
-                uint32_t *src = src_idx < 0 ? &tmp : &mask[src_idx];
-                uint32_t *dst = dst_idx < 0 ? &tmp : &mask[dst_idx];
-                *dst = *src;
+                uint32_t *src_mask = src_idx < 0 ? &tmp_mask : &mask[src_idx];
+                uint32_t *dst_mask = dst_idx < 0 ? &tmp_mask : &mask[dst_idx];
+                uint32_t *src_clear = src_idx < 0 ? &tmp_clear : &clear[src_idx];
+                uint32_t *dst_clear = dst_idx < 0 ? &tmp_clear : &clear[dst_idx];
+                *dst_mask = *src_mask;
+                *dst_clear = *src_clear;
             }
             break;
         }
@@ -972,8 +976,14 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
         case SWS_UOP_SWAP_BYTES:
             for (int i = 0; i < 4; i++) {
                 switch (ff_sws_pixel_type_size(uop->type)) {
-                case 2: mask[i] = av_bswap16(mask[i]); break;
-                case 4: mask[i] = av_bswap32(mask[i]); break;
+                case 2:
+                    mask[i] = av_bswap16(mask[i]);
+                    clear[i] = av_bswap16(clear[i]);
+                    break;
+                case 4:
+                    mask[i] = av_bswap32(mask[i]);
+                    clear[i] = av_bswap32(clear[i]);
+                    break;
                 }
             }
             break;
@@ -983,18 +993,19 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
                 if (!SWS_COMP_TEST(uop->mask, i))
                     continue;
                 SwsPixel val = uop->data.vec4[i];
-                if (!pixel_is_repeating(uop->type, val) ||
-                    (clear_val >= 0 && clear_val != val.u8))
+                if (!pixel_is_repeating(uop->type, val))
                     return AVERROR(ENOTSUP); /* would require different bytes */
                 mask[i] = 0xFFFFFFFFul; /* (uint8_t[4]) { -1, -1, -1, -1 } */
-                clear_val = val.u8;
+                clear[i] = val.u32;
             }
             break;
 
         case SWS_UOP_EXPAND_PAIR:
         case SWS_UOP_EXPAND_QUAD:
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 4; i++) {
                 mask[i] = 0x01010101 * (mask[i] & 0xFF);
+                clear[i] = 0x01010101 * (clear[i] & 0xFF);
+            }
             break;
 
         case SWS_UOP_WRITE_PLANAR:
@@ -1015,7 +1026,6 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
             *par = (SwsShuffleUOp) {
                 .read_size   = read_elems * read_size,
                 .write_size  = write_elems * write_size,
-                .clear       = clear_val > 0,
             };
 
             /* Generate baseline shuffle for a single pixel */
@@ -1024,8 +1034,10 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
                 const int offset = i * write_size;
                 for (int b = 0; b < write_size; b++) {
                     const int8_t idx = mask[i] >> (b * 8);
+                    const uint8_t clear_val = idx < 0 ? clear[i] >> (b * 8) : 0;
                     data->mask[offset + b]  = idx;
-                    data->clear[offset + b] = idx < 0 ? clear_val : 0;
+                    data->clear[offset + b] = clear_val;
+                    par->clear |= clear_val != 0;
                 }
             }
 
