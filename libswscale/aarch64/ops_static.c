@@ -200,7 +200,6 @@ static void asmgen_setup_unpack(SwsAArch64Context *s, const SwsAArch64OpImplPara
 {
     RasmContext *r = s->rctx;
     RasmOp *vmask = regs->vk;
-    RasmOp mask_gpr = a64op_w(s->tmp0);
     uint32_t mask_val[4] = { 0 };
 
     /* Generate masks. */
@@ -216,15 +215,15 @@ static void asmgen_setup_unpack(SwsAArch64Context *s, const SwsAArch64OpImplPara
         }
         if (!mask_val[i]) {
             /**
-             * All-one values in movi only work up to 8-bit, and then
-             * at full 16- or 32-bit, but not for intermediate values
-             * like 10-bit. In those cases, we use mov + dup instead.
+             * All-one values fit in a single instruction: movi up to
+             * 8-bit, or movi with msl to shift in ones from the bottom
+             * for 32-bit elements.
              */
-            if (val <= 0xff || val == 0xffff) {
-                i_movi(r, vmask[i], IMM(val));
+            if (val <= 0xff) {
+                i_movi (r, vmask[i], IMM(val));
             } else {
-                i_mov (r, mask_gpr, IMM(val));
-                i_dup (r, vmask[i], mask_gpr);
+                const int shift = (val > 0xffff) ? 16 : 8;
+                i_movis(r, vmask[i], IMM(val >> shift), a64op_msl(shift));
             }
             mask_val[i] = val;
             vmask[i] = v_16b(vmask[i]);
