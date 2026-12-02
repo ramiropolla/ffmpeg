@@ -663,7 +663,10 @@ SWS_FOR_STRUCT(PX, CLEAR, DECL_ENTRY, .setup = ff_sws_setup_vec4)
  * Arithmetic operations *
  *************************/
 
-DECL_FUNC(mul, const SwsCompMask mask)
+DECL_FUNC(mul, const SwsCompMask mask,
+               const uint8_t idx0, const uint8_t idx1,
+               const uint8_t idx2, const uint8_t idx3,
+               const SwsCompMask zero)
 {
     const SwsOpPriv *priv = SWS_OP_PRIV(impl);
     const pixel_t scale = priv->px[0];
