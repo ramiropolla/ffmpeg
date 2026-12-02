@@ -173,18 +173,16 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
             mova m0, [shuffleq]
     %endif
     %if cpuflag(avx512)
-            vpmovb2m k1, m0 ; needed for vpblendmb / vpermb
-        %if CLEAR_VALUE == 0
+            vpmovb2m k1, m0 ; needed for vpermb
             knotq k1, k1
-        %endif
     %endif
 
             ; setup clear value register if needed
     %if CLEAR_VALUE != 0 ; clear-to-0 is implicitly handled by pshufb / vpermb
-        %if cpuflag(avx512)
-            vpternlogd m2, m2, m2, 0xff
+        %if LANE_ALIGNED
+            VBROADCASTI128 m2, [shuffleq + 16]
         %else
-            pcmpeqb m2, m2
+            mova m2, [shuffleq + mmsize]
         %endif
     %endif
 
@@ -207,20 +205,12 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
             READ m1, [srcq + srcidxq]
     %if LANE_ALIGNED || mmsize == 16
             pshufb m1, m0
-    %elif CLEAR_VALUE == 0
-            vpermb m1{k1}{z}, m0, m1
     %else
-            vpermb m1, m0, m1
+            vpermb m1{k1}{z}, m0, m1
     %endif
 
     %if CLEAR_VALUE != 0
-        %if cpuflag(avx512)
-            vpblendmb m1{k1}, m1, m2
-        %elif avx_enabled
-            vpblendvb m1, m1, m2, m0
-        %else
-            pblendvb m1, m2
-        %endif
+            por m1, m2
     %endif
 
             WRITE [dstq + dstidxq], m1
