@@ -399,9 +399,13 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
             int src_j = is_offset ? 4 : (j - 1);
             if (p->par.lin.zero & SWS_MASK(i, src_j))
                 continue;
-            uint8_t vc_i = i_coeff / nelems;
-            uint8_t vc_j = i_coeff & (nelems - 1);
-            RasmOp vcoeff = a64op_elem(vc[vc_i], vc_j);
+            RasmOp vcoeff = rasm_op_none();
+            if (!is_offset) {
+                uint8_t vc_i = i_coeff / nelems;
+                uint8_t vc_j = i_coeff & (nelems - 1);
+                vcoeff = a64op_elem(vc[vc_i], vc_j);
+                i_coeff++;
+            }
             /**
              * The first coefficient of a row is not used as a multiplication
              * operand if it is either an offset (broadcast) or one (move).
@@ -413,7 +417,6 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
                 vcoeff = vint[i_vint++];
             }
             regs->linear_vcoeff[i][j] = vcoeff;
-            i_coeff++;
             first = false;
             if (!is_offset && overwritten[src_j])
                 save_mask |= SWS_COMP(src_j);

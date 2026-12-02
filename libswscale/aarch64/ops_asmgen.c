@@ -930,8 +930,10 @@ static void linear_pass(SwsAArch64Context *s, const SwsAArch64OpImplParams *p,
     /**
      * The non-zero coefficients have been packed in aarch64_setup_linear()
      * in sequential order into the individual lanes of the coefficient
-     * vector registers. We must follow the same order of execution here.
+     * vector registers, followed by the broadcast offsets. We must follow
+     * the same order of execution here.
      */
+    int offset_pos = AARCH64_IMPL_DATA_OFFSET + 16 * linear_num_vregs(p);
     LOOP_MASK(p, i) {
         bool first = true;
         RasmNode *pre_mul = rasm_get_current_node(r);
@@ -943,7 +945,11 @@ static void linear_pass(SwsAArch64Context *s, const SwsAArch64OpImplParams *p,
             RasmOp vsrc = sx[src_j];
             RasmOp vcoeff = regs->linear_vcoeff[i][j];
             if (first && is_offset) {
-                i_dup (r, dx[i], vcoeff);               CMTF("v%c[%u]  = broadcast(offset[%u]);", cvh, i, i);
+                RasmOp dst = a64op_scalar(dx[i], s->vec_size);
+                i_ldr (r, dst, a64op_off(s->impl, offset_pos)); CMTF("v%c[%u]  = offset[%u];", cvh, i, i);
+                offset_pos += 16;
+                /* The continuation load increments impl, so it must follow this load. */
+                s->load_cont_node = rasm_get_current_node(r);
             } else if (first && !is_offset) {
                 if (p->par.lin.one & SWS_MASK(i, src_j)) {
                     i_mov16b(r, dx[i], vsrc);           CMTF("v%c[%u]  = vsrc%c[%u];", cvh, i, cvh, src_j);
