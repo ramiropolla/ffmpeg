@@ -107,7 +107,8 @@ process_fn 4
 ; about when this works, refer to `solve_shuffle()` in ops_optimizer.c.
 ;
 ; This macro gets instantiated for every parameter combination of
-; SWS_UOP_RW_SHUFFLE, which embeds the clear value and read and write sizes.
+; SWS_UOP_RW_SHUFFLE, which embeds the read and write sizes, along with a flag
+; that specifies whether clear values are nonzero.
 ;
 ; Since pshufb can't shuffle across lanes, we only call SSE4 versions for
 ; all shuffles that are not a clean multiple of 128 bits (e.g. rgb24 -> rgb0),
@@ -144,7 +145,7 @@ process_fn 4
 %endmacro
 
 %macro RW_SHUFFLE 3
-%assign CLEAR_VALUE %1
+%assign CLEAR       %1
 %assign READ_SIZE   %2
 %assign WRITE_SIZE  %3
 
@@ -178,7 +179,7 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
     %endif
 
             ; setup clear value register if needed
-    %if CLEAR_VALUE != 0 ; clear-to-0 is implicitly handled by pshufb / vpermb
+    %if CLEAR ; clear-to-0 is implicitly handled by pshufb / vpermb
         %if LANE_ALIGNED
             VBROADCASTI128 m2, [shuffleq + 16]
         %else
@@ -209,7 +210,7 @@ cglobal NAME, 6, 10, 3, exec, shuffle, bx, y, bxend, yend, src, dst, src_stride,
             vpermb m1{k1}{z}, m0, m1
     %endif
 
-    %if CLEAR_VALUE != 0
+    %if CLEAR
             por m1, m2
     %endif
 

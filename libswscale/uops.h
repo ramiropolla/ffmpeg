@@ -222,13 +222,13 @@ typedef enum SwsUOpType {
 } SwsUOpType;
 
 typedef struct SwsShuffleUOp {
-    uint8_t clear_value; /* value to clear elements with negative indices to */
-    uint8_t read_size;   /* input bytes per iteration */
-    uint8_t write_size;  /* output bytes per iteration */
+    uint8_t clear;      /* clear values are nonzero */
+    uint8_t read_size;  /* input bytes per iteration */
+    uint8_t write_size; /* output bytes per iteration */
 } SwsShuffleUOp;
 
 typedef struct SwsShuffleMask {
-    int8_t mask[16];    /* shuffle index mask, or -1 to clear bytes (to `clear_value`) */
+    int8_t mask[16];    /* shuffle index mask, or -1 to clear bytes */
     uint8_t clear[16];  /* values for bytes with a negative mask index */
     uint8_t pixels;     /* number of pixels per iteration */
 } SwsShuffleMask;
