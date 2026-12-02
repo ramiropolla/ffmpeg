@@ -1008,8 +1008,6 @@ static void asmgen_op_dither(SwsAArch64Context *s, const SwsAArch64OpImplParams 
     RasmOp ptr = s->tmp0;
     RasmOp tmp1 = s->tmp1;
     RasmOp wtmp1 = a64op_w(tmp1);
-    RasmOp dither_vl = regs->vt[0];
-    RasmOp dither_vh = regs->vt[1];
     RasmOp bx64 = a64op_x(s->bx);
     RasmOp y64 = a64op_x(s->y);
 
@@ -1029,31 +1027,21 @@ static void asmgen_op_dither(SwsAArch64Context *s, const SwsAArch64OpImplParams 
      * avoid this, the matrix buffer is over-allocated by the largest
      * y_offset value, with the extra rows repeating the first rows of
      * the matrix. This way, we only need to mask the y offset once, and
-     * can safely increment the dither matrix pointer by fixed offsets
-     * for every y_offset change.
+     * can safely load the rows at fixed offsets from the dither matrix
+     * pointer for every y_offset value.
      */
 
     /**
-     * Sort components by y_offset value so that we can start dithering
-     * with the smallest value, and increment the pointer upwards for
-     * each new offset. The dither matrix is over-allocated and may be
-     * over-read at the top, but it cannot be over-read before the start
-     * of the buffer. Since we only mask the y offset once, this would
-     * be an issue if we tried to subtract a value larger than the
-     * initial y_offset.
+     * Start with the smallest y_offset value, so that the rows for the
+     * other values are loaded at positive offsets from the same pointer.
+     * The dither matrix is over-allocated and may be over-read at the
+     * top, but it cannot be over-read before the start of the buffer.
+     * Since we only mask the y offset once, this would be an issue if we
+     * tried to load a row below the initial y_offset.
      */
-    int sorted[4];
-    int n_comps = 0;
-    /* Very cheap bucket sort. */
-    int max_offset = 0;
+    int min_y_off = UINT8_MAX;
     LOOP_MASK(p, i)
-        max_offset = FFMAX(max_offset, p->par.dither.y_offset[i]);
-    for (int y_off = 0; y_off <= max_offset; y_off++) {
-        LOOP_MASK(p, i) {
-            if (p->par.dither.y_offset[i] == y_off)
-                sorted[n_comps++] = i;
-        }
-    }
+        min_y_off = FFMIN(min_y_off, p->par.dither.y_offset[i]);
 
     /**
      * We use ubfiz to mask and shift left in one single instruction:
@@ -1086,52 +1074,56 @@ static void asmgen_op_dither(SwsAArch64Context *s, const SwsAArch64OpImplParams 
         src_ptr = ptr;
     }
 
-    int last_y_off = -1;
-    int prev_i = 0;
-    for (int sorted_i = 0; sorted_i < n_comps; sorted_i++) {
-        int i = sorted[sorted_i];
-        uint8_t y_off = p->par.dither.y_offset[i];
-        bool do_load = (y_off != last_y_off);
+    /* Calculate pointer inside dither_matrix. */
+    RasmOp lsb   = IMM(dither_size_log2 + sizeof_float_log2);
+    RasmOp width = IMM(dither_size_log2);
+    /**
+     * The ubfiz instruction for the y offset performs masking
+     * by the dither matrix size and shifts by the stride.
+     */
+    if (min_y_off == 0) {
+        i_ubfiz(r, tmp1,  y64,  lsb, width);        CMT("tmp1 = (y & (dither_size - 1)) * dither_size * sizeof(float);");
+    } else {
+        i_add  (r, wtmp1, s->y, IMM(min_y_off));    CMT("tmp1 = y + min_y_off;");
+        i_ubfiz(r, tmp1,  tmp1, lsb, width);        CMT("tmp1 = (tmp1 & (dither_size - 1)) * dither_size * sizeof(float);");
+    }
+    i_add(r, ptr, src_ptr, tmp1);                   CMT("ptr += tmp1;");
 
-        if (last_y_off < 0) {
-            /* On the first run, calculate pointer inside dither_matrix. */
-            RasmOp lsb   = IMM(dither_size_log2 + sizeof_float_log2);
-            RasmOp width = IMM(dither_size_log2);
-            /**
-             * The ubfiz instruction for the y offset performs masking
-             * by the dither matrix size and shifts by the stride.
-             */
-            if (y_off == 0) {
-                i_ubfiz(r, tmp1,  y64,  lsb, width);        CMT("tmp1 = (y & (dither_size - 1)) * dither_size * sizeof(float);");
-            } else {
-                i_add  (r, wtmp1, s->y, IMM(y_off));        CMTF("tmp1 = y + y_off[%u];", i);
-                i_ubfiz(r, tmp1,  tmp1, lsb, width);        CMT("tmp1 = (tmp1 & (dither_size - 1)) * dither_size * sizeof(float);");
-            }
-            i_add(r, ptr, src_ptr, tmp1);                   CMT("ptr += tmp1;");
-        } else if (do_load) {
-            /**
-             * On subsequent runs, just increment the pointer.
-             * The matrix is over-allocated, so we don't risk
-             * overreading.
-             */
-            int delta = (y_off - last_y_off) * (1 << dither_size_log2) * sizeof(float);
-            i_add(r, ptr, ptr, IMM(delta));                 CMTF("ptr += (y_off[%u] - y_off[%u]) * dither_size * sizeof(float);", i, prev_i);
+    /**
+     * Load the rows for all y_offset values up front, and only then add
+     * them. This gives in-order cores time to complete the loads before
+     * they are used.
+     */
+    const int row_size = (1 << dither_size_log2) * sizeof(float);
+    RasmOp *vdl = &regs->vt[0];
+    RasmOp *vdh = &regs->vt[4];
+    int row[4];
+    int n_rows = 0;
+    LOOP_MASK(p, i) {
+        const int y_off = p->par.dither.y_offset[i];
+        row[i] = n_rows;
+        for (int k = 0; k < i; k++) {
+            if (SWS_COMP_TEST(p->mask, k) && p->par.dither.y_offset[k] == y_off)
+                row[i] = row[k];
         }
+        if (row[i] != n_rows)
+            continue;
+        n_rows++;
 
-        if (do_load) {
-            RasmOp dither_vlq = v_q(dither_vl);
-            RasmOp dither_vhq = v_q(dither_vh);
-            i_ldp (r, dither_vlq, dither_vhq, a64op_base(ptr)); CMT("vdither[0..1] = *ptr;");
-        }
-
-        i_fadd    (r, dl[i], sl[i], dither_vl);             CMTF("vl[%u] += vdither[0];", i);
+        const int offset = (y_off - min_y_off) * row_size;
+        av_assert0(offset <= 1008); /* ldp immediate range */
+        RasmOp addr = a64op_off(ptr, offset);
         if (s->use_vh) {
-            i_fadd(r, dh[i], sh[i], dither_vh);             CMTF("vh[%u] += vdither[1];", i);
+            i_ldp(r, v_q(vdl[row[i]]), v_q(vdh[row[i]]), addr); CMTF("{ vditherl[%d], vditherh[%d] } = ptr[y_off[%u] - min_y_off];", row[i], row[i], i);
+        } else {
+            i_ldr(r, v_q(vdl[row[i]]), addr);                   CMTF("vditherl[%d] = ptr[y_off[%u] - min_y_off];", row[i], i);
         }
-        sl = dl;
-        sh = dh;
+    }
 
-        last_y_off = y_off;
-        prev_i = i;
+    LOOP_MASK(p, i) {
+        i_fadd    (r, dl[i], sl[i], vdl[row[i]]);   CMTF("vl[%u] += vditherl[%d];", i, row[i]);
+        if (s->use_vh) {
+            i_fadd(r, dh[i], sh[i], vdh[row[i]]);   CMTF("vh[%u] += vditherh[%d];", i, row[i]);
+        }
     }
 }
