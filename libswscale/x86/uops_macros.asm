@@ -86,6 +86,7 @@
     DECL_OP %1, u8_rw_shuffle_x_4_16                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 4, 16
     DECL_OP %1, u8_rw_shuffle_x_5_15                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 5, 15
     DECL_OP %1, u8_rw_shuffle_x_6_12                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 6, 12
+    DECL_OP %1, u8_rw_shuffle_x_6_16                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 6, 16
     DECL_OP %1, u8_rw_shuffle_x_8_12                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 8, 12
     DECL_OP %1, u8_rw_shuffle_x_8_16                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 8, 16
     DECL_OP %1, u8_rw_shuffle_x_10_15                   , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 10, 15
