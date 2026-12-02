@@ -114,6 +114,7 @@
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_4_16                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 4, 16) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_5_15                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 5, 15) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_6_12                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 6, 12) \
+    MACRO(__VA_ARGS__, u8_rw_shuffle_x_6_16                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 6, 16) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_8_12                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 8, 12) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_8_16                    , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 8, 16) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_10_15                   , SWS_PIXEL_U8 , SWS_UOP_RW_SHUFFLE      , 0x1, 0, 10, 15) \
@@ -137,6 +138,7 @@
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_4_16                    , .type = SWS_PIXEL_U8 , .uop = SWS_UOP_RW_SHUFFLE      , .mask = 0x1, .par.shuffle.clear = 0, .par.shuffle.read_size = 4, .par.shuffle.write_size = 16) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_5_15                    , .type = SWS_PIXEL_U8 , .uop = SWS_UOP_RW_SHUFFLE      , .mask = 0x1, .par.shuffle.clear = 0, .par.shuffle.read_size = 5, .par.shuffle.write_size = 15) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_6_12                    , .type = SWS_PIXEL_U8 , .uop = SWS_UOP_RW_SHUFFLE      , .mask = 0x1, .par.shuffle.clear = 0, .par.shuffle.read_size = 6, .par.shuffle.write_size = 12) \
+    MACRO(__VA_ARGS__, u8_rw_shuffle_x_6_16                    , .type = SWS_PIXEL_U8 , .uop = SWS_UOP_RW_SHUFFLE      , .mask = 0x1, .par.shuffle.clear = 0, .par.shuffle.read_size = 6, .par.shuffle.write_size = 16) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_8_12                    , .type = SWS_PIXEL_U8 , .uop = SWS_UOP_RW_SHUFFLE      , .mask = 0x1, .par.shuffle.clear = 0, .par.shuffle.read_size = 8, .par.shuffle.write_size = 12) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_8_16                    , .type = SWS_PIXEL_U8 , .uop = SWS_UOP_RW_SHUFFLE      , .mask = 0x1, .par.shuffle.clear = 0, .par.shuffle.read_size = 8, .par.shuffle.write_size = 16) \
     MACRO(__VA_ARGS__, u8_rw_shuffle_x_10_15                   , .type = SWS_PIXEL_U8 , .uop = SWS_UOP_RW_SHUFFLE      , .mask = 0x1, .par.shuffle.clear = 0, .par.shuffle.read_size = 10, .par.shuffle.write_size = 15) \
