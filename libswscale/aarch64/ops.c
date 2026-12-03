@@ -198,39 +198,44 @@ static int aarch64_setup(const SwsUOp *uop, const SwsAArch64OpImplParams *p,
 }
 
 /*********************************************************************/
-typedef struct ShuffleDynPriv {
+typedef struct DynPriv {
     SwsAArch64Cores cores;
     SwsCompiledOp   comp[2]; /* for out-of-order and in-order cores */
-} ShuffleDynPriv;
+} DynPriv;
 
 /**
  * Run the variant for the kind of the current core. A thread that is
  * migrated during the call keeps running the variant it started with,
  * which only affects the speed.
  */
-static void shuffle_dyn(const SwsOpExec *exec, const void *priv,
-                        int bx_start, int y_start, int bx_end, int y_end)
+static void compiled_dyn(const SwsOpExec *exec, const void *priv,
+                         int bx_start, int y_start, int bx_end, int y_end)
 {
-    const ShuffleDynPriv *p = priv;
+    const DynPriv *p = priv;
     const SwsCompiledOp *comp = &p->comp[ff_sws_aarch64_on_inorder_core(&p->cores)];
     comp->func(exec, comp->priv, bx_start, y_start, bx_end, y_end);
 }
 
-static void shuffle_dyn_free(void *priv)
+static void compiled_dyn_free(void *priv)
 {
-    ShuffleDynPriv *p = priv;
+    DynPriv *p = priv;
     for (int i = 0; i < 2; i++)
         ff_sws_compiled_op_unref(&p->comp[i]);
     av_free(p);
 }
 
-static int compile_shuffle_dyn(SwsContext *ctx, const SwsCompiledOp *ooo,
-                               const SwsCompiledOp *inorder, SwsCompiledOp *out)
+/**
+ * Combine the compiled ops for out-of-order and in-order cores into one,
+ * which runs the variant for the kind of the current core on each call.
+ * On success, the references to `ooo` and `inorder` are taken over.
+ */
+static int compile_dyn(const SwsCompiledOp *ooo, const SwsCompiledOp *inorder,
+                       SwsCompiledOp *out)
 {
     if (ooo->block_size != inorder->block_size)
         return AVERROR(ENOTSUP);
 
-    ShuffleDynPriv *p = av_mallocz(sizeof(*p));
+    DynPriv *p = av_mallocz(sizeof(*p));
     if (!p)
         return AVERROR(ENOMEM);
     p->cores   = *ff_sws_aarch64_get_cores();
@@ -238,9 +243,9 @@ static int compile_shuffle_dyn(SwsContext *ctx, const SwsCompiledOp *ooo,
     p->comp[1] = *inorder;
 
     *out = (SwsCompiledOp) {
-        .func        = shuffle_dyn,
+        .func        = compiled_dyn,
         .priv        = p,
-        .free        = shuffle_dyn_free,
+        .free        = compiled_dyn_free,
         .slice_align = FFMAX(ooo->slice_align, inorder->slice_align),
         .block_size  = ooo->block_size,
         .cpu_flags   = AV_CPU_FLAG_NEON,
@@ -249,8 +254,6 @@ static int compile_shuffle_dyn(SwsContext *ctx, const SwsCompiledOp *ooo,
         out->over_read[i]  = FFMAX(ooo->over_read[i],  inorder->over_read[i]);
         out->over_write[i] = FFMAX(ooo->over_write[i], inorder->over_write[i]);
     }
-
-    av_log(ctx, AV_LOG_VERBOSE, "Choosing the packed shuffle variant per core\n");
     return 0;
 }
 
@@ -429,7 +432,7 @@ static int compile_shuffle_per_core(SwsContext *ctx, const SwsUOp *uop,
         return ret;
     }
 
-    ret = compile_shuffle_dyn(ctx, &ooo, &inorder, out);
+    ret = compile_dyn(&ooo, &inorder, out);
     if (ret == AVERROR(ENOTSUP)) {
         /**
          * The structured variant processes a different block size than the
@@ -441,20 +444,21 @@ static int compile_shuffle_per_core(SwsContext *ctx, const SwsUOp *uop,
             ff_sws_compiled_op_unref(&ooo);
             return ret;
         }
-        ret = compile_shuffle_dyn(ctx, &ooo, &inorder, out);
+        ret = compile_dyn(&ooo, &inorder, out);
     }
     if (ret < 0) {
         ff_sws_compiled_op_unref(&inorder);
         ff_sws_compiled_op_unref(&ooo);
         return ret;
     }
+    av_log(ctx, AV_LOG_VERBOSE, "Choosing the packed shuffle variant per core\n");
     return 0;
 }
 
 /**
  * Packed shuffle fast path. The entire conversion is performed by a single
  * standalone function, chosen by the kinds of cores of the system (see
- * cores.h); on systems with both kinds, on each call (see shuffle_dyn()).
+ * cores.h); on systems with both kinds, on each call (see compiled_dyn()).
  */
 static int compile_shuffle_aarch64(SwsContext *ctx, const SwsUOp *uop,
                                    SwsCompiledOp *out)
@@ -470,25 +474,18 @@ static int compile_shuffle_aarch64(SwsContext *ctx, const SwsUOp *uop,
 }
 
 /*********************************************************************/
-static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
-                                SwsCompiledOp *out)
+/**
+ * Compile the chain of kernels for in-order or out-of-order cores,
+ * depending on `inorder`. If `has_variant` is not NULL, it is set to
+ * whether any of the kernels has a separate in-order variant.
+ */
+static int compile_chain(SwsContext *ctx, const SwsUOpList *uops, bool inorder,
+                         SwsCompiledOp *out, bool *has_variant)
 {
     int ret;
 
-    const int cpu_flags = av_get_cpu_flags();
-    if (!(cpu_flags & AV_CPU_FLAG_NEON))
-        return AVERROR(ENOTSUP);
-
-    if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_RW_SHUFFLE) {
-        const SwsUOp *uop = &uops->ops[0];
-        ret = compile_shuffle_aarch64(ctx, uop, out);
-        if (ret >= 0) {
-            char name[SWS_UOP_NAME_MAX];
-            ff_sws_uop_name(uop, name);
-            av_log(ctx, AV_LOG_VERBOSE, "Using aarch64 packed shuffle fast path: %s\n", name);
-        }
-        return ret;
-    }
+    if (has_variant)
+        *has_variant = false;
 
     /* Use at most two full vregs during the widest precision section */
     int block_size = (uops->pixel_size_max == 4) ? 8 : 16;
@@ -508,6 +505,11 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
     for (int i = 0; i < uops->num_ops; i++) {
         SwsAArch64OpImplParams params = { 0 };
         convert_to_aarch64_impl(&uops->ops[i], block_size, &params);
+        if (has_inorder_variant(&params)) {
+            params.inorder = inorder;
+            if (has_variant)
+                *has_variant = true;
+        }
         SwsFuncPtr func = aarch64_lookup(&params);
         if (!func) {
             ret = AVERROR(ENOTSUP);
@@ -546,6 +548,68 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
 error:
     ff_sws_op_chain_free(chain);
     return ret;
+}
+
+/* Compile the chain for both kinds of cores and choose on each call. */
+static int compile_chain_per_core(SwsContext *ctx, const SwsUOpList *uops,
+                                  SwsCompiledOp *out)
+{
+    SwsCompiledOp ooo;
+    bool has_variant;
+    int ret = compile_chain(ctx, uops, false, &ooo, &has_variant);
+    if (ret < 0 || !has_variant) {
+        /* All kernels are the same on both kinds of cores. */
+        *out = ooo;
+        return ret;
+    }
+
+    SwsCompiledOp inorder;
+    ret = compile_chain(ctx, uops, true, &inorder, NULL);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&ooo);
+        return ret;
+    }
+
+    ret = compile_dyn(&ooo, &inorder, out);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&inorder);
+        ff_sws_compiled_op_unref(&ooo);
+        return ret;
+    }
+    av_log(ctx, AV_LOG_VERBOSE, "Choosing the kernel variants per core\n");
+    return 0;
+}
+
+static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
+                                SwsCompiledOp *out)
+{
+    const int cpu_flags = av_get_cpu_flags();
+    if (!(cpu_flags & AV_CPU_FLAG_NEON))
+        return AVERROR(ENOTSUP);
+
+    if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_RW_SHUFFLE) {
+        const SwsUOp *uop = &uops->ops[0];
+        int ret = compile_shuffle_aarch64(ctx, uop, out);
+        if (ret >= 0) {
+            char name[SWS_UOP_NAME_MAX];
+            ff_sws_uop_name(uop, name);
+            av_log(ctx, AV_LOG_VERBOSE, "Using aarch64 packed shuffle fast path: %s\n", name);
+        }
+        return ret;
+    }
+
+    /**
+     * The kernels are chosen by the kinds of cores of the system (see
+     * cores.h); on systems with both kinds, on each call.
+     */
+    switch (ff_sws_aarch64_get_cores()->mode) {
+    case SWS_AARCH64_CORES_DYNAMIC:
+        return compile_chain_per_core(ctx, uops, out);
+    case SWS_AARCH64_CORES_INORDER:
+        return compile_chain(ctx, uops, true, out, NULL);
+    default:
+        return compile_chain(ctx, uops, false, out, NULL);
+    }
 }
 
 /*********************************************************************/
