@@ -71,7 +71,7 @@ typedef enum SwsAArch64CoreMode {
 
 typedef struct SwsAArch64Cores {
     SwsAArch64CoreMode mode;
-    uint64_t inorder_mask;  /* SWS_AARCH64_CORES_DYNAMIC: in-order CPUs */
+    uint64_t inorder_mask;  /* in-order CPUs, if there are both kinds */
 #if SWS_AARCH64_CORES_RSEQ
     ptrdiff_t rseq_cpu_id;  /* offset of rseq.cpu_id from the thread pointer */
 #endif
@@ -82,6 +82,13 @@ typedef struct SwsAArch64Cores {
  * which is valid for the lifetime of the process. Thread-safe.
  */
 const SwsAArch64Cores *ff_sws_aarch64_get_cores(void);
+
+/**
+ * Mode to compile kernels for on the calling thread: SWS_AARCH64_CORES_INORDER
+ * if its affinity only allows in-order cores, otherwise the mode of the
+ * system. Threads created later by the calling thread inherit its affinity.
+ */
+SwsAArch64CoreMode ff_sws_aarch64_compile_mode(void);
 
 #if SWS_AARCH64_CORES_WIN32
 unsigned ff_sws_aarch64_current_cpu(void);
