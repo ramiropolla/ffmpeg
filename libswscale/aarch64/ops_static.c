@@ -383,12 +383,7 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
     const uint32_t coeff_mask = linear_coeff_mask(p);
     const int nelems = linear_vreg_nelems(p->type);
 
-    /**
-     * Populate operands matrix from packed data into linear_vcoeff matrix
-     * and compute mask for rows that must be saved before being overwritten.
-     */
-    SwsCompMask save_mask = 0;
-    bool overwritten[4] = { false, false, false, false };
+    /* Populate operands matrix from packed data into linear_vcoeff matrix. */
     int i_coeff = 0;
     LOOP_MASK(p, i) {
         for (int j = 0; j < 5; j++) {
@@ -405,9 +400,32 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
                 i_coeff++;
             }
             regs->linear_vcoeff[i][j] = vcoeff;
-            if (!is_offset && overwritten[src_j])
-                save_mask |= SWS_COMP(src_j);
-            overwritten[i] = true;
+        }
+    }
+
+    /**
+     * Compute mask for rows that must be saved before being overwritten,
+     * following the order in which asmgen_op_linear() emits the terms:
+     * row by row, or round-robin by term index across rows if interleaved.
+     * Each row writes its output register with its first term.
+     */
+    SwsCompMask save_mask = 0;
+    bool overwritten[4] = { false, false, false, false };
+    const bool interleaved = linear_interleaved(p);
+    for (int t = 0; t < (interleaved ? 5 : 1); t++) {
+        LOOP_MASK(p, i) {
+            int n = 0;
+            for (int j = 0; j < 5; j++) {
+                bool is_offset = (j == 0);
+                int src_j = is_offset ? 4 : (j - 1);
+                if (p->par.lin.zero & SWS_MASK(i, src_j))
+                    continue;
+                if (interleaved && n++ != t)
+                    continue;
+                if (!is_offset && overwritten[src_j])
+                    save_mask |= SWS_COMP(src_j);
+                overwritten[i] = true;
+            }
         }
     }
 
