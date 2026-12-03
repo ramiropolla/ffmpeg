@@ -18,6 +18,15 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config.h"
+
+#if HAVE_SCHED_GETAFFINITY
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE
+#endif
+#include <sched.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,6 +245,7 @@ static av_cold void cores_init(void)
      * Both kinds of cores (unidentified cores count as out-of-order): only
      * choose on each call if the current CPU number can be read cheaply.
      */
+    cores.inorder_mask = inorder;
 #if SWS_AARCH64_CORES_RSEQ
     /* __rseq_size is 0 if glibc didn't register the rseq area. */
     if (__rseq_size < offsetof(struct rseq, cpu_id) + sizeof(uint32_t))
@@ -244,12 +254,29 @@ static av_cold void cores_init(void)
 #elif !SWS_AARCH64_CORES_WIN32
     return;
 #endif
-    cores.inorder_mask = inorder;
-    cores.mode         = SWS_AARCH64_CORES_DYNAMIC;
+    cores.mode = SWS_AARCH64_CORES_DYNAMIC;
 }
 
 const SwsAArch64Cores *ff_sws_aarch64_get_cores(void)
 {
     ff_thread_once(&cores_once, cores_init);
     return &cores;
+}
+
+SwsAArch64CoreMode ff_sws_aarch64_compile_mode(void)
+{
+    const SwsAArch64Cores *c = ff_sws_aarch64_get_cores();
+#if HAVE_SCHED_GETAFFINITY && defined(CPU_ISSET)
+    cpu_set_t set;
+    if (!c->inorder_mask || sched_getaffinity(0, sizeof(set), &set))
+        return c->mode;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, &set) &&
+            (cpu >= 64 || !((c->inorder_mask >> cpu) & 1)))
+            return c->mode;
+    }
+    return SWS_AARCH64_CORES_INORDER;
+#else
+    return c->mode;
+#endif
 }

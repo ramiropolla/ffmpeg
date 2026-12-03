@@ -449,13 +449,14 @@ static int compile_shuffle_per_core(SwsContext *ctx, const SwsUOp *uop,
 
 /**
  * Packed shuffle fast path. The entire conversion is performed by a single
- * standalone function, chosen by the kinds of cores of the system (see
- * cores.h); on systems with both kinds, on each call (see compiled_dyn()).
+ * standalone function, chosen by the kinds of cores that the thread may
+ * run on (see cores.h); on systems with both kinds, on each call (see
+ * compiled_dyn()).
  */
 static int compile_shuffle_aarch64(SwsContext *ctx, const SwsUOp *uop,
                                    SwsCompiledOp *out)
 {
-    switch (ff_sws_aarch64_get_cores()->mode) {
+    switch (ff_sws_aarch64_compile_mode()) {
     case SWS_AARCH64_CORES_DYNAMIC:
         return compile_shuffle_per_core(ctx, uop, out);
     case SWS_AARCH64_CORES_INORDER:
@@ -591,10 +592,10 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
     }
 
     /**
-     * The kernels are chosen by the kinds of cores of the system (see
-     * cores.h); on systems with both kinds, on each call.
+     * The kernels are chosen by the kinds of cores that the thread may run
+     * on (see cores.h); on systems with both kinds, on each call.
      */
-    switch (ff_sws_aarch64_get_cores()->mode) {
+    switch (ff_sws_aarch64_compile_mode()) {
     case SWS_AARCH64_CORES_DYNAMIC:
         return compile_chain_per_core(ctx, uops, out);
     case SWS_AARCH64_CORES_INORDER:
