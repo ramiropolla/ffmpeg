@@ -71,6 +71,12 @@ static void print_op_label(const RasmContext *rctx,
 static void print_op_imm(AVBPrint *bp, RasmOp op)
 {
     av_bprintf(bp, "#%d", a64op_imm_val(op));
+    uint8_t type = a64op_imm_ext_type(op);
+    if (type != AARCH64_IMM_NONE) {
+        const char *name = (type == AARCH64_IMM_LSL) ? "lsl" : "msl";
+        uint8_t amount = a64op_imm_ext_amount(op);
+        av_bprintf(bp, ", %s #%d", name, amount);
+    }
 }
 
 /*********************************************************************/

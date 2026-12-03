@@ -325,10 +325,16 @@ typedef enum AArch64OpType {
 /*********************************************************************/
 /* AARCH64_OP_IMM */
 
-static inline RasmOp a64op_imm(int32_t val)
+#define AARCH64_IMM_NONE 0
+#define AARCH64_IMM_LSL  1
+#define AARCH64_IMM_MSL  2
+
+static inline RasmOp a64op_imm(int32_t val, uint8_t ext_type, uint8_t ext_amount)
 {
     RasmOp op = rasm_op_new(AARCH64_OP_IMM);
     op.u32[0] = (uint32_t) val;
+    op.u8[4]  = ext_type;
+    op.u8[5]  = ext_amount;
     return op;
 }
 
@@ -337,7 +343,11 @@ static inline int32_t a64op_imm_val(RasmOp op)
     return (int32_t) op.u32[0];
 }
 
-#define IMM(val) a64op_imm(val)
+static inline uint8_t a64op_imm_ext_type  (RasmOp op) { return op.u8[4]; }
+static inline uint8_t a64op_imm_ext_amount(RasmOp op) { return op.u8[5]; }
+
+#define IMM(val)             a64op_imm(val, AARCH64_IMM_NONE, 0)
+#define IMM_MSL(val, amount) a64op_imm(val, AARCH64_IMM_MSL,  amount)
 
 /*********************************************************************/
 /* AARCH64_OP_GPR */
