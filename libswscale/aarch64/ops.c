@@ -466,25 +466,18 @@ static int compile_shuffle_aarch64(SwsContext *ctx, const SwsUOp *uop,
 }
 
 /*********************************************************************/
-static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
-                                SwsCompiledOp *out)
+/**
+ * Compile the chain of kernels for in-order or out-of-order cores,
+ * depending on `inorder`. If `has_variant` is not NULL, it is set to
+ * whether any of the kernels has a separate in-order variant.
+ */
+static int compile_chain(SwsContext *ctx, const SwsUOpList *uops, bool inorder,
+                         SwsCompiledOp *out, bool *has_variant)
 {
     int ret;
 
-    const int cpu_flags = av_get_cpu_flags();
-    if (!(cpu_flags & AV_CPU_FLAG_NEON))
-        return AVERROR(ENOTSUP);
-
-    if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_RW_SHUFFLE) {
-        const SwsUOp *uop = &uops->ops[0];
-        ret = compile_shuffle_aarch64(ctx, uop, out);
-        if (ret >= 0) {
-            char name[SWS_UOP_NAME_MAX];
-            ff_sws_uop_name(uop, name);
-            av_log(ctx, AV_LOG_VERBOSE, "Using aarch64 packed shuffle fast path: %s\n", name);
-        }
-        return ret;
-    }
+    if (has_variant)
+        *has_variant = false;
 
     /* Use at most two full vregs during the widest precision section */
     int block_size = (uops->pixel_size_max == 4) ? 8 : 16;
@@ -504,6 +497,11 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
     for (int i = 0; i < uops->num_ops; i++) {
         SwsAArch64UOpImplParams params = { 0 };
         convert_to_aarch64_impl(&uops->ops[i], block_size, &params);
+        if (has_inorder_variant(&params)) {
+            params.inorder = inorder;
+            if (has_variant)
+                *has_variant = true;
+        }
         SwsFuncPtr func = aarch64_lookup(&params);
         if (!func) {
             ret = AVERROR(ENOTSUP);
@@ -542,6 +540,68 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
 error:
     ff_sws_op_chain_free(chain);
     return ret;
+}
+
+/* Compile the chain for both kinds of cores and choose on each call. */
+static int compile_chain_per_core(SwsContext *ctx, const SwsUOpList *uops,
+                                  SwsCompiledOp *out)
+{
+    SwsCompiledOp ooo;
+    bool has_variant;
+    int ret = compile_chain(ctx, uops, false, &ooo, &has_variant);
+    if (ret < 0 || !has_variant) {
+        /* All kernels are the same on both kinds of cores. */
+        *out = ooo;
+        return ret;
+    }
+
+    SwsCompiledOp inorder;
+    ret = compile_chain(ctx, uops, true, &inorder, NULL);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&ooo);
+        return ret;
+    }
+
+    ret = compile_dyn(&ooo, &inorder, out);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&inorder);
+        ff_sws_compiled_op_unref(&ooo);
+        return ret;
+    }
+    av_log(ctx, AV_LOG_VERBOSE, "Choosing the kernel variants per core\n");
+    return 0;
+}
+
+static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
+                                SwsCompiledOp *out)
+{
+    const int cpu_flags = av_get_cpu_flags();
+    if (!(cpu_flags & AV_CPU_FLAG_NEON))
+        return AVERROR(ENOTSUP);
+
+    if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_RW_SHUFFLE) {
+        const SwsUOp *uop = &uops->ops[0];
+        int ret = compile_shuffle_aarch64(ctx, uop, out);
+        if (ret >= 0) {
+            char name[SWS_UOP_NAME_MAX];
+            ff_sws_uop_name(uop, name);
+            av_log(ctx, AV_LOG_VERBOSE, "Using aarch64 packed shuffle fast path: %s\n", name);
+        }
+        return ret;
+    }
+
+    /**
+     * The kernels are chosen by the kinds of cores of the system (see
+     * cores.h); on systems with both kinds, on each call.
+     */
+    switch (ff_sws_aarch64_get_cores()->mode) {
+    case SWS_AARCH64_CORES_DYNAMIC:
+        return compile_chain_per_core(ctx, uops, out);
+    case SWS_AARCH64_CORES_INORDER:
+        return compile_chain(ctx, uops, true, out, NULL);
+    default:
+        return compile_chain(ctx, uops, false, out, NULL);
+    }
 }
 
 /*********************************************************************/

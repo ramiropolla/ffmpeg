@@ -61,7 +61,7 @@ typedef struct SwsAArch64UOpImplParams {
     SwsCompMask         mask;
     SwsPixelType        type;
     uint8_t block_size;
-    uint8_t inorder;    /* SWS_UOP_RW_SHUFFLE: scheduled for in-order cores */
+    uint8_t inorder;    /* scheduled for in-order cores (see has_inorder_variant()) */
     SwsUOpParams par;
     SwsAArch64ShuffleLdSt ldst;
 } SwsAArch64UOpImplParams;
@@ -123,6 +123,21 @@ static inline int linear_num_vregs(const SwsAArch64UOpImplParams *params)
     const int count = av_popcount(linear_coeff_mask(params));
     const int nelems = linear_vreg_nelems(params->type);
     return (count + nelems - 1) / nelems;
+}
+
+/**
+ * Whether the kernel for these parameters (with inorder unset) has a
+ * separate variant scheduled for in-order cores. All other kernels have a
+ * single version that is used on every core.
+ */
+static inline bool has_inorder_variant(const SwsAArch64UOpImplParams *params)
+{
+    switch (params->uop) {
+    case SWS_UOP_RW_SHUFFLE:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* Multiplication instructions have by-element variants for some types. */
