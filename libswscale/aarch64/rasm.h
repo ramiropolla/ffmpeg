@@ -61,7 +61,6 @@ static inline uint8_t rasm_op_type(RasmOp op) { return op.u8[7]; }
 
 typedef enum RasmOpType {
     RASM_OP_NONE = 0,
-    RASM_OP_IMM,
     RASM_OP_LABEL,
     RASM_OP_NB,
 } RasmOpType;
@@ -74,22 +73,6 @@ static inline RasmOp rasm_op_none(void)
 }
 
 #define OPN rasm_op_none()
-
-/* RASM_OP_IMM */
-
-static inline RasmOp rasm_op_imm(int32_t val)
-{
-    RasmOp op = rasm_op_new(RASM_OP_IMM);
-    op.u32[0] = (uint32_t) val;
-    return op;
-}
-
-static inline int32_t rasm_op_imm_val(RasmOp op)
-{
-    return (int32_t) op.u32[0];
-}
-
-#define IMM(val) rasm_op_imm(val)
 
 /* RASM_OP_LABEL */
 
@@ -310,7 +293,8 @@ typedef enum AArch64InsnId {
 
 /* Supported AArch64 operand types */
 typedef enum AArch64OpType {
-    AARCH64_OP_GPR = RASM_OP_NB,
+    AARCH64_OP_IMM = RASM_OP_NB,
+    AARCH64_OP_GPR,
     AARCH64_OP_VEC,
     AARCH64_OP_BASE,
     AARCH64_OP_COND,
@@ -337,6 +321,23 @@ typedef enum AArch64OpType {
 #define AARCH64_COND_LE 0xd
 #define AARCH64_COND_AL 0xe
 #define AARCH64_COND_NV 0xf
+
+/*********************************************************************/
+/* AARCH64_OP_IMM */
+
+static inline RasmOp a64op_imm(int32_t val)
+{
+    RasmOp op = rasm_op_new(AARCH64_OP_IMM);
+    op.u32[0] = (uint32_t) val;
+    return op;
+}
+
+static inline int32_t a64op_imm_val(RasmOp op)
+{
+    return (int32_t) op.u32[0];
+}
+
+#define IMM(val) a64op_imm(val)
 
 /*********************************************************************/
 /* AARCH64_OP_GPR */

@@ -45,14 +45,6 @@ static void indent_to(AVBPrint *bp, unsigned line_start, int col)
 }
 
 /*********************************************************************/
-/* RASM_OP_IMM */
-
-static void print_op_imm(AVBPrint *bp, RasmOp op)
-{
-    av_bprintf(bp, "#%d", rasm_op_imm_val(op));
-}
-
-/*********************************************************************/
 /* RASM_OP_LABEL */
 
 static void print_op_label(const RasmContext *rctx,
@@ -71,6 +63,14 @@ static void print_op_label(const RasmContext *rctx,
             av_bprintf(bp, "%df",  local_id);
         }
     }
+}
+
+/*********************************************************************/
+/* AARCH64_OP_IMM */
+
+static void print_op_imm(AVBPrint *bp, RasmOp op)
+{
+    av_bprintf(bp, "#%d", a64op_imm_val(op));
 }
 
 /*********************************************************************/
@@ -229,11 +229,11 @@ static void print_op(const RasmContext *rctx,
                      const int *local_labels, RasmOp op)
 {
     switch (rasm_op_type(op)) {
-    case RASM_OP_IMM:
-        print_op_imm(bp, op);
-        break;
     case RASM_OP_LABEL:
         print_op_label(rctx, bp, op, local_labels);
+        break;
+    case AARCH64_OP_IMM:
+        print_op_imm(bp, op);
         break;
     case AARCH64_OP_GPR:
         print_op_gpr(bp, op);
