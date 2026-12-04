@@ -66,6 +66,8 @@ typedef struct SwsAArch64OpImplParams {
 /* Number of elements in each linear coefficient vector register. */
 static inline int linear_vreg_nelems(SwsPixelType type)
 {
+    if (type == SWS_PIXEL_U8)
+        return 1;
     return 16 / ff_sws_pixel_type_size(type);
 }
 
