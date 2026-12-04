@@ -627,7 +627,7 @@ static void asmgen_uop_convert(SwsAArch64Context *s, const SwsAArch64UOpImplPara
     AArch64VecViews dh[4] = A64OP_VEC_VIEWS4(regs->dh);
 
     /**
-     * Since each instruction in the convert operation needs specific
+     * Since each instruction in the convert uop needs specific
      * element types, it is simpler to use arrangement specifiers for
      * each operand instead of reshaping all vectors.
      */
