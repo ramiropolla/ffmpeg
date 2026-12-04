@@ -927,9 +927,9 @@ static void linear_pass(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
         return;
 
     /**
-     * The non-zero coefficients have been packed in aarch64_setup_linear()
-     * in sequential order into the individual lanes of the coefficient
-     * vector registers. We must follow the same order of execution here.
+     * The multiplication operands have been packed in aarch64_setup_linear()
+     * in sequential order into the coefficient vector registers. The same
+     * order is followed in asmgen_setup_linear().
      */
     LOOP_MASK(p, i) {
         bool first = true;

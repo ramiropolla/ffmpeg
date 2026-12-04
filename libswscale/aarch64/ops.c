@@ -73,16 +73,18 @@ static int aarch64_setup_linear(const SwsAArch64UOpImplParams *p,
     av_assert0(num_vregs <= 4);
     uint8_t coeffs[4 * 16] = { 0 };
 
-    /* Copy multiplication operands, packed in sequential order. */
+    /* Broadcast the coefficients used as multiplication operands. */
     const uint32_t coeff_mask = linear_coeff_mask(p);
+    const int nelems = linear_vreg_nelems(p->type);
     int i_coeff = 0;
     const int size = ff_sws_pixel_type_size(p->type);
     LOOP_MASK(p, i) {
         for (int j = 0; j < 4; j++) {
             if (!(coeff_mask & SWS_MASK(i, j)))
                 continue;
-            memcpy(&coeffs[i_coeff++ * size],
-                   &uop->data.mat4x5[i][j], size);
+            uint8_t *dst = &coeffs[i_coeff++ * 16 / nelems];
+            for (int k = 0; k < 16 / nelems; k += size)
+                memcpy(&dst[k], &uop->data.mat4x5[i][j], size);
         }
     }
     ff_sws_op_priv_pack(res, coeffs, num_vregs * 16);
