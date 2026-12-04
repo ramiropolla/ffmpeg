@@ -58,5 +58,6 @@
     ENTRY(SWS_UOP_CLEAR,                "clear")                     \
     ENTRY(SWS_UOP_DITHER,               "dither")                    \
     ENTRY(SWS_UOP_LUT_3D,               "lut_3d")                    \
+    ENTRY(SWS_UOP_MEMSET,               "memset")                    \
 
 #endif /* SWSCALE_UOPS_LIST_H */

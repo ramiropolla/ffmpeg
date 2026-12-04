@@ -1084,6 +1084,32 @@ static int solve_shuffle(const SwsUOpList *const uops, SwsUOp *out)
     return AVERROR(EINVAL);
 }
 
+/**
+ * Try replacing the entire uop list by SWS_UOP_MEMSET, for a constant
+ * written to a single plane.
+ */
+static int solve_memset(const SwsUOpList *uops, SwsUOp *out)
+{
+    if (uops->num_ops != 2)
+        return AVERROR(ENOTSUP);
+    const SwsUOp *clear = &uops->ops[0];
+    const SwsUOp *write = &uops->ops[1];
+    if (clear->uop != SWS_UOP_CLEAR ||
+        write->uop != SWS_UOP_WRITE_PLANAR ||
+        write->mask != SWS_COMP_ELEMS(1) ||
+        clear->mask != write->mask ||
+        ff_sws_pixel_type_size(clear->type) != ff_sws_pixel_type_size(write->type))
+        return AVERROR(ENOTSUP);
+
+    *out = (SwsUOp) {
+        .uop  = SWS_UOP_MEMSET,
+        .type = write->type,
+        .mask = write->mask,
+        .data.vec4[0] = clear->data.vec4[0],
+    };
+    return 0;
+}
+
 /* Only checks exact integer scale ops */
 static bool is_scale(const SwsUOp *op, int64_t val)
 {
@@ -1146,6 +1172,18 @@ retry:
                 }
             }
             break;
+        }
+    }
+
+    /* Try replacing the entire uop list by a memset of a single plane */
+    if (flags & SWS_UOP_FLAG_MEMSET) {
+        SwsUOp set;
+        int ret = solve_memset(uops, &set);
+        if (ret >= 0) {
+            ff_sws_uop_list_remove_at(uops, 0, uops->num_ops);
+            return ff_sws_uop_list_append(uops, &set);
+        } else if (ret != AVERROR(ENOTSUP)) {
+            return ret;
         }
     }
 

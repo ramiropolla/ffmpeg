@@ -163,6 +163,7 @@ typedef enum SwsUOpFlagBits {
     SWS_UOP_FLAG_EXPAND_BIT   = (1 << 2), /* backend implements SWS_UOP_EXPAND_BIT */
     SWS_UOP_FLAG_READ_PALETTE = (1 << 3), /* backend implements SWS_UOP_READ_PALETTE */
     SWS_UOP_FLAG_PUNNING      = (1 << 5), /* allow type punning float data as int */
+    SWS_UOP_FLAG_MEMSET       = (1 << 6), /* backend implements SWS_UOP_MEMSET */
 } SwsUOpFlagBits;
 
 typedef enum SwsUOpType {
@@ -216,6 +217,13 @@ typedef enum SwsUOpType {
     SWS_UOP_LINEAR_FMA,      /* with SWS_UOP_FLAG_FMA */
     SWS_UOP_DITHER,          /* mask = components to dither */
     SWS_UOP_LUT_3D,          /* mask = needed output components */
+
+    /**
+     * Whole-row uop on a single plane, which replaces the entire uop list.
+     * It is implemented as a plain memory operation over any number of
+     * bytes, so that no block size or tail handling is needed.
+     */
+    SWS_UOP_MEMSET,          /* set all elements to the value in data.vec4[0] */
 
     /* Platform-specific uops would go here */
     SWS_UOP_TYPE_NB,
