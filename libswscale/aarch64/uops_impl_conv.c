@@ -72,10 +72,10 @@ static int shuffle_lane_bytes(const SwsUOp *uop, int *period)
         return 0;
 
     /**
-     * Least common multiple of 16 and the read size, repeated up to 64
-     * bytes (at most 4 vector registers are needed).
+     * Least common multiple of 16 and the read size, repeated up to
+     * SHUFFLE_MAX_BYTES, as in the other shuffle functions.
      */
-    const int max_bytes = 64;
+    const int max_bytes = SHUFFLE_MAX_BYTES;
     int lcm = 16;
     while (lcm % size)
         lcm += 16;
