@@ -80,15 +80,31 @@ static inline int linear_num_offsets(const SwsAArch64UOpImplParams *params)
     return count;
 }
 
-/* Compute number of vector registers needed to store all coefficients. */
+/* Mask of the linear coefficients used as multiplication operands. */
+static inline uint32_t linear_coeff_mask(const SwsAArch64UOpImplParams *params)
+{
+    const bool fadd = (params->uop == SWS_UOP_LINEAR) && (params->type == SWS_PIXEL_F32);
+    uint32_t mask = 0;
+    LOOP_MASK(params, i) {
+        bool first = !!(params->par.lin.zero & SWS_MASK_OFF(i));
+        for (int j = 0; j < 4; j++) {
+            if (params->par.lin.zero & SWS_MASK(i, j))
+                continue;
+            if (!((params->par.lin.one & SWS_MASK(i, j)) && (first || fadd)))
+                mask |= SWS_MASK(i, j);
+            first = false;
+        }
+    }
+    return mask;
+}
+
+/**
+ * Compute number of vector registers needed to store the coefficients
+ * used as multiplication operands.
+ */
 static inline int linear_num_vregs(const SwsAArch64UOpImplParams *params)
 {
-    int count = 0;
-    LOOP_MASK(params, i) {
-        for (int j = 0; j < 4; j++)
-            if (!(params->par.lin.zero & SWS_MASK(i, j)))
-                count++;
-    }
+    const int count = av_popcount(linear_coeff_mask(params));
     const int nelems = linear_vreg_nelems(params->type);
     return (count + nelems - 1) / nelems;
 }
