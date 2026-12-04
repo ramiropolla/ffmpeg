@@ -335,6 +335,16 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64UOpImplPar
     RasmOp *vc = regs->vk;
     RasmOp *vt = regs->vt;
 
+    /**
+     * Integer mul/mla by element does not exist for 8-bit elements.
+     * For this type, the coefficients used as multiplication operands
+     * are broadcast into full temp vectors instead. Temp vectors 8-11
+     * are otherwise only used by the floating-point fmul+fadd path, so
+     * they are free for integer types.
+     */
+    if (p->type == SWS_PIXEL_U8)
+        vc = &vt[8];
+
     /* Preload coefficients from impl->priv. */
     const int num_vregs = linear_num_vregs(p);
     setup_by_element_vk(s, p, regs, num_vregs);
@@ -344,18 +354,8 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64UOpImplPar
               "impl->priv", s->impl, AARCH64_IMPL_DATA_OFFSET);
     asmgen_set_load_cont_node(s);
 
-    /**
-     * Integer mul/mla by element does not exist for 8-bit elements.
-     * For this type, the coefficients used as multiplication operands
-     * are broadcast into full temp vectors instead. Temp vectors 8-11
-     * are otherwise only used by the floating-point fmul+fadd path, so
-     * they are free for integer types.
-     */
-    const bool dup_coeffs = !mul_by_element(p->type);
     const uint32_t coeff_mask = linear_coeff_mask(p);
     const int nelems = linear_vreg_nelems(p->type);
-    RasmOp *vint = &vt[8];
-    int i_vint = 0;
 
     /**
      * Populate operands matrix from packed data into linear_vcoeff matrix
@@ -370,7 +370,6 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64UOpImplPar
     };
     int i_coeff = 0;
     LOOP_MASK(p, i) {
-        bool first = true;
         for (int j = 0; j < 5; j++) {
             bool is_offset = (j == 0);
             int src_j = is_offset ? 4 : (j - 1);
@@ -379,22 +378,15 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64UOpImplPar
             RasmOp vcoeff = rasm_op_none();
             if (!is_offset && (coeff_mask & SWS_MASK(i, src_j))) {
                 uint8_t vc_i = i_coeff / nelems;
-                uint8_t vc_j = i_coeff & (nelems - 1);
-                vcoeff = a64op_elem(vc[vc_i], vc_j);
+                if (nelems == 1) {
+                    vcoeff = vc[vc_i];
+                } else {
+                    uint8_t vc_j = i_coeff & (nelems - 1);
+                    vcoeff = a64op_elem(vc[vc_i], vc_j);
+                }
                 i_coeff++;
             }
-            /**
-             * The first coefficient of a row is not used as a multiplication
-             * operand if it is either an offset (broadcast) or one (move).
-             */
-            bool is_one = !is_offset && (p->par.lin.one & SWS_MASK(i, src_j));
-            if (dup_coeffs && !(first && (is_offset || is_one))) {
-                av_assert0(i_vint < 4);
-                i_dup(r, vint[i_vint], vcoeff);             CMTF("vcoeff%u = broadcast(coeff[%u][%u]);", i_vint, i, src_j);
-                vcoeff = vint[i_vint++];
-            }
             regs->linear_vcoeff[i][j] = vcoeff;
-            first = false;
             if (!is_offset && overwritten[src_j])
                 save_mask |= SWS_COMP(src_j);
             overwritten[i] = true;
