@@ -19,6 +19,7 @@
  */
 
 #include "../ops_chain.h"
+#include "../ops_internal.h"
 
 #include "libavutil/avassert.h"
 #include "libavutil/avstring.h"
@@ -587,12 +588,78 @@ static int compile_chain_per_core(SwsContext *ctx, const SwsUOpList *uops,
     return 0;
 }
 
+/*********************************************************************/
+void ff_sws_memset16_neon(uint16_t *dst, uint16_t val, size_t count);
+void ff_sws_memset32_neon(uint32_t *dst, uint32_t val, size_t count);
+
+typedef struct MemsetPriv {
+    int size;       /* element size in bytes */
+    uint32_t value; /* expanded to 32 bits */
+} MemsetPriv;
+
+/**
+ * SWS_UOP_MEMSET works on entire rows of a single plane, over any number
+ * of bytes, so it is compiled with a block size of 1 and without
+ * over-write. The dispatcher then always calls it for whole rows (never
+ * for a separate tail), and the rows of each slice can be merged into one
+ * run of bytes, like in the memcpy backend.
+ */
+static void process_memset(const SwsOpExec *exec, const void *priv,
+                           int bx_start, int y_start, int bx_end, int y_end)
+{
+    const MemsetPriv *p = priv;
+    av_assert1(bx_start == 0 && bx_end == exec->width);
+
+    uint8_t *out = exec->out[0];
+    const ptrdiff_t out_stride = exec->out_stride[0];
+    size_t bytes = (size_t) bx_end * exec->block_size_out[0];
+    int lines = y_end - y_start;
+    ff_sws_merge_rows(&out, NULL, out_stride, 0, &bytes, &lines, p->size);
+
+    for (int y = 0; y < lines; y++) {
+        switch (p->size) {
+        case 1: memset(out, p->value, bytes); break;
+        case 2: ff_sws_memset16_neon((uint16_t *) out, p->value, bytes >> 1); break;
+        case 4: ff_sws_memset32_neon((uint32_t *) out, p->value, bytes >> 2); break;
+        }
+        out += out_stride;
+    }
+}
+
+static int compile_memset_aarch64(SwsContext *ctx, const SwsUOp *uop,
+                                  SwsCompiledOp *out)
+{
+    MemsetPriv *p = av_mallocz(sizeof(*p));
+    if (!p)
+        return AVERROR(ENOMEM);
+    p->size  = ff_sws_pixel_type_size(uop->type);
+    p->value = uop->data.vec4[0].u32;
+
+    *out = (SwsCompiledOp) {
+        .func        = process_memset,
+        .priv        = p,
+        .free        = av_free,
+        .slice_align = 1,
+        .block_size  = 1,
+        .cpu_flags   = AV_CPU_FLAG_NEON,
+    };
+
+    char name[SWS_UOP_NAME_MAX];
+    ff_sws_uop_name(uop, name);
+    av_log(ctx, AV_LOG_VERBOSE, "Using aarch64 memset fast path: %s\n", name);
+    return 0;
+}
+
+/*********************************************************************/
 static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
                                 SwsCompiledOp *out)
 {
     const int cpu_flags = av_get_cpu_flags();
     if (!(cpu_flags & AV_CPU_FLAG_NEON))
         return AVERROR(ENOTSUP);
+
+    if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_MEMSET)
+        return compile_memset_aarch64(ctx, &uops->ops[0], out);
 
     if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_RW_SHUFFLE) {
         const SwsUOp *uop = &uops->ops[0];
@@ -627,7 +694,8 @@ static int compile_ops_aarch64(SwsContext *ctx, const SwsOpList *ops,
     if (!uops)
         return AVERROR(ENOMEM);
 
-    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB;
+    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB |
+                        SWS_UOP_FLAG_MEMSET;
     if (!(ctx->flags & SWS_BITEXACT))
         flags |= SWS_UOP_FLAG_FMA;
     int ret = ff_sws_ops_translate(ctx, ops, flags, uops);

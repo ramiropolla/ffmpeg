@@ -423,7 +423,6 @@ ENTRY(ff_sws_clear_ffff_8_u32_1101_neon,            { .uop = SWS_UOP_CLEAR,     
 ENTRY(ff_sws_clear_ffff_16_u8_0011_neon,            { .uop = SWS_UOP_CLEAR,        .block_size = 16, .type = SWS_PIXEL_U8,  .mask = 0x3, .par.clear = { .one = 0x0, .zero = 0x0 } })
 ENTRY(ff_sws_clear_ffff_16_u8_0101_neon,            { .uop = SWS_UOP_CLEAR,        .block_size = 16, .type = SWS_PIXEL_U8,  .mask = 0x5, .par.clear = { .one = 0x0, .zero = 0x0 } })
 ENTRY(ff_sws_clear_ffff_16_u8_0110_neon,            { .uop = SWS_UOP_CLEAR,        .block_size = 16, .type = SWS_PIXEL_U8,  .mask = 0x6, .par.clear = { .one = 0x0, .zero = 0x0 } })
-ENTRY(ff_sws_clear_ffff_16_u16_0001_neon,           { .uop = SWS_UOP_CLEAR,        .block_size = 16, .type = SWS_PIXEL_U16, .mask = 0x1, .par.clear = { .one = 0x0, .zero = 0x0 } })
 ENTRY(ff_sws_clear_ffff_16_u16_0011_neon,           { .uop = SWS_UOP_CLEAR,        .block_size = 16, .type = SWS_PIXEL_U16, .mask = 0x3, .par.clear = { .one = 0x0, .zero = 0x0 } })
 ENTRY(ff_sws_clear_ffff_16_u16_0111_neon,           { .uop = SWS_UOP_CLEAR,        .block_size = 16, .type = SWS_PIXEL_U16, .mask = 0x7, .par.clear = { .one = 0x0, .zero = 0x0 } })
 ENTRY(ff_sws_clear_ffff_16_u16_1000_neon,           { .uop = SWS_UOP_CLEAR,        .block_size = 16, .type = SWS_PIXEL_U16, .mask = 0x8, .par.clear = { .one = 0x0, .zero = 0x0 } })

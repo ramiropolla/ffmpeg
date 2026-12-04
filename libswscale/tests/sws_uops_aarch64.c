@@ -246,7 +246,8 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     if (!uops)
         return AVERROR(ENOMEM);
 
-    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB;
+    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB |
+                        SWS_UOP_FLAG_MEMSET;
     if (!(ctx->flags & SWS_BITEXACT))
         flags |= SWS_UOP_FLAG_FMA;
     ret = ff_sws_ops_translate(ctx, ops, flags, uops);
@@ -256,6 +257,12 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     }
     if (ret < 0)
         goto end;
+
+    /* SWS_UOP_MEMSET is not a table entry (see ops.c) */
+    if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_MEMSET) {
+        *out = (SwsCompiledOp) { 0 };
+        goto end;
+    }
 
     /* Use at most two full vregs during the widest precision section */
     int block_size = (uops->pixel_size_max == 4) ? 8 : 16;

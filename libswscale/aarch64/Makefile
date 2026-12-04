@@ -12,6 +12,7 @@ NEON-OBJS   += aarch64/hscale.o                 \
                aarch64/yuv2rgb_neon.o           \
 
 NEON-OBJS   += aarch64/cores.o                  \
+               aarch64/memset_neon.o            \
                aarch64/ops.o                    \
                aarch64/uops_neon.gen.o          \
 
