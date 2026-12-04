@@ -352,6 +352,7 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
      * they are free for integer types.
      */
     const bool dup_coeffs = !mul_by_element(p->type);
+    const uint32_t coeff_mask = linear_coeff_mask(p);
     const int nelems = linear_vreg_nelems(p->type);
     RasmOp *vint = &vt[8];
     int i_vint = 0;
@@ -376,7 +377,7 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
             if (p->par.lin.zero & SWS_MASK(i, src_j))
                 continue;
             RasmOp vcoeff = rasm_op_none();
-            if (!is_offset) {
+            if (!is_offset && (coeff_mask & SWS_MASK(i, src_j))) {
                 uint8_t vc_i = i_coeff / nelems;
                 uint8_t vc_j = i_coeff & (nelems - 1);
                 vcoeff = a64op_elem(vc[vc_i], vc_j);

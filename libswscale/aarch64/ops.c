@@ -69,23 +69,20 @@ static SwsFuncPtr aarch64_lookup(const SwsAArch64OpImplParams *p)
 static int aarch64_setup_linear(const SwsAArch64OpImplParams *p,
                                 const SwsUOp *uop, SwsImplResult *res)
 {
-    /**
-     * Compute number of full vector registers needed to pack all non-zero
-     * coefficients.
-     */
     const int num_vregs = linear_num_vregs(p);
     av_assert0(num_vregs <= 4);
     uint8_t coeffs[4 * 16] = { 0 };
 
-    /* Copy non-zero coefficients, packed in sequential order. */
+    /* Copy multiplication operands, packed in sequential order. */
+    const uint32_t coeff_mask = linear_coeff_mask(p);
     int i_coeff = 0;
     const int size = ff_sws_pixel_type_size(p->type);
     LOOP_MASK(p, i) {
         for (int j = 0; j < 4; j++) {
-            if (!(p->par.lin.zero & SWS_MASK(i, j))) {
-                memcpy(&coeffs[i_coeff++ * size],
-                       &uop->data.mat4x5[i][j], size);
-            }
+            if (!(coeff_mask & SWS_MASK(i, j)))
+                continue;
+            memcpy(&coeffs[i_coeff++ * size],
+                   &uop->data.mat4x5[i][j], size);
         }
     }
     ff_sws_op_priv_pack(res, coeffs, num_vregs * 16);
