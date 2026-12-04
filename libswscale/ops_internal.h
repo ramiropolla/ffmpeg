@@ -71,4 +71,41 @@ int ff_sws_op_list_split_at(SwsOpList *ops1, SwsOpList **ops2, int index);
  */
 int ff_sws_op_list_split_planes(SwsOpList *ops1, SwsOpList **ops2, SwsCompMask planes);
 
+/**
+ * Merge rows into one if total padding does not exceed this number of bytes.
+ * Chosen to align with the typical L1 cache size of modern CPUs, as this
+ * avoids the risk of the implementation loading one extra unnecessary cache
+ * line.
+ */
+#define SWS_MAX_PADDING 64
+
+/**
+ * Merge the `*lines` rows of `*bytes` bytes each, starting at `*out` (and
+ * `*in`, if not NULL), into a single run of bytes, if the padding between
+ * rows is small enough. Negative strides are handled by moving the pointers
+ * to the last row. The padding bytes between rows are processed as well.
+ *
+ * @param elem_size Size in bytes of the elements processed. Rows are only
+ *                  merged if the stride is a multiple of it.
+ */
+static inline void ff_sws_merge_rows(uint8_t **out, const uint8_t **in,
+                                     ptrdiff_t out_stride, ptrdiff_t in_stride,
+                                     size_t *bytes, int *lines, int elem_size)
+{
+    const size_t abs_stride = FFABS(out_stride);
+    if ((in && out_stride != in_stride) ||
+        abs_stride > *bytes + SWS_MAX_PADDING ||
+        abs_stride % elem_size)
+        return;
+
+    if (out_stride < 0) {
+        const ptrdiff_t offset = (*lines - 1) * out_stride;
+        *out += offset;
+        if (in)
+            *in += offset;
+    }
+    *bytes += (*lines - 1) * abs_stride;
+    *lines = 1;
+}
+
 #endif /* SWSCALE_OPS_INTERNAL_H */
