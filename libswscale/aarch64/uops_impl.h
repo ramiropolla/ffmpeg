@@ -61,7 +61,6 @@ typedef struct SwsAArch64UOpImplParams {
     SwsCompMask         mask;
     SwsPixelType        type;
     uint8_t block_size;
-    uint8_t inorder;    /* scheduled for in-order cores (see has_inorder_variant()) */
     SwsUOpParams par;
     SwsAArch64ShuffleLdSt ldst;
 } SwsAArch64UOpImplParams;
@@ -130,24 +129,27 @@ static inline int linear_num_vregs(const SwsAArch64UOpImplParams *params)
  * and vector banks (round-robin by term index), instead of row by row.
  * Consecutive instructions are then independent, which avoids stalls on
  * the multiply-accumulate latency on in-order cores. This is done in the
- * in-order variants for all types except for the f32 fmul+fadd path.
+ * in-order variants (`inorder`) for all types except for the f32
+ * fmul+fadd path.
  */
-static inline bool linear_interleaved(const SwsAArch64UOpImplParams *params)
+static inline bool linear_interleaved(const SwsAArch64UOpImplParams *params,
+                                      bool inorder)
 {
-    return params->inorder &&
+    return inorder &&
            (params->type != SWS_PIXEL_F32 || params->uop == SWS_UOP_LINEAR_FMA);
 }
 
 /**
- * Whether the kernel for these parameters (with inorder unset) has a
- * separate variant scheduled for in-order cores. All other kernels have a
- * single version that is used on every core.
+ * Whether the kernel for these parameters has a separate variant scheduled
+ * for in-order cores (listed with ENTRY_PER_CORE() in uops_entries.c). All
+ * other kernels have a single version that is used on every core.
  */
 static inline bool has_inorder_variant(const SwsAArch64UOpImplParams *params)
 {
     switch (params->uop) {
     case SWS_UOP_RW_SHUFFLE:
-        return true;
+        /* The tbl variant (the structured variant is only used on in-order cores). */
+        return !params->ldst.num_in;
     case SWS_UOP_LINEAR:
     case SWS_UOP_LINEAR_FMA:
         /* The terms are interleaved across rows (see linear_interleaved()). */

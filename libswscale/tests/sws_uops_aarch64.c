@@ -197,8 +197,6 @@ static int aarch64_uop_impl_cmp(const void *a, const void *b)
     }
     }
 
-    if (pa->inorder != pb->inorder)
-        return (int) pa->inorder - pb->inorder;
     if (pa->block_size != pb->block_size)
         return (int) pa->block_size - pb->block_size;
     if (pa->type != pb->type)
@@ -265,7 +263,6 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     for (int i = 0; i < uops->num_ops; i++) {
         SwsAArch64UOpImplParams params = { 0 };
         convert_to_aarch64_impl(&uops->ops[i], block_size, &params);
-        const SwsAArch64UOpImplParams base = params;
         ret = aarch64_collect_uop(&params, s);
         if (ret < 0)
             goto end;
@@ -275,14 +272,6 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
              * and do not use fmla (selected by SWS_BITEXACT).
              */
             params.uop = SWS_UOP_LINEAR;
-            ret = aarch64_collect_uop(&params, s);
-            if (ret < 0)
-                goto end;
-        }
-        if (has_inorder_variant(&base)) {
-            /* Generate the functions for both kinds of cores. */
-            params = base;
-            params.inorder = 1;
             ret = aarch64_collect_uop(&params, s);
             if (ret < 0)
                 goto end;
@@ -471,17 +460,12 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
                     par->shuffle.read_size, par->shuffle.write_size);
         if (params->block_size) /* lane mode */
             av_strlcatf(func_name, sizeof(func_name), "_lane%u", params->block_size);
-        if (params->inorder)
-            av_strlcatf(func_name, sizeof(func_name), "_inorder");
         break;
     }
-    if (params->uop == SWS_UOP_RW_SHUFFLE) {
-        /* The mask is always the same, and the type is in the name if it varies. */
-        av_strlcatf(func_name, sizeof(func_name), "_neon,");
-    } else {
-        av_strlcatf(func_name, sizeof(func_name), "_%u_%s_%04x%s_neon,",
-                    params->block_size, pixel_type_names[params->type], nibble_mask(params->mask),
-                    params->inorder ? "_inorder" : "");
+    if (params->uop != SWS_UOP_RW_SHUFFLE) {
+        /* For the shuffle, the mask is always the same, and the type is in the name if it varies. */
+        av_strlcatf(func_name, sizeof(func_name), "_%u_%s_%04x",
+                    params->block_size, pixel_type_names[params->type], nibble_mask(params->mask));
     }
 
     char uop_name[UOP_NAME_WIDTH + 2];
@@ -490,8 +474,21 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
     char type_name[TYPE_NAME_WIDTH + 2];
     snprintf(type_name, sizeof(type_name), "%s,", pixel_types[params->type]);
 
-    av_bprintf(bp, "ENTRY(%-*s { .uop = %-*s .block_size = %2u, .type = %-*s .mask = 0x%x",
-               FUNC_NAME_WIDTH, func_name, UOP_NAME_WIDTH, uop_name,
+    /**
+     * Kernels with a separate variant for in-order cores are listed with
+     * the names of both variants (see aarch64/ops.c).
+     */
+    char name[sizeof(func_name) + 8], name_inorder[sizeof(func_name) + 16];
+    snprintf(name, sizeof(name), "%s_neon,", func_name);
+    if (has_inorder_variant(params)) {
+        snprintf(name_inorder, sizeof(name_inorder), "%s_inorder_neon,", func_name);
+        av_bprintf(bp, "ENTRY_PER_CORE(%-*s %-*s",
+                   FUNC_NAME_WIDTH, name, FUNC_NAME_WIDTH + 8, name_inorder);
+    } else {
+        av_bprintf(bp, "ENTRY(%-*s", FUNC_NAME_WIDTH, name);
+    }
+    av_bprintf(bp, " { .uop = %-*s .block_size = %2u, .type = %-*s .mask = 0x%x",
+               UOP_NAME_WIDTH, uop_name,
                params->block_size, TYPE_NAME_WIDTH, type_name, params->mask);
     switch (params->uop) {
     case SWS_UOP_PERMUTE:
@@ -546,8 +543,6 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
         }
         break;
     }
-    if (params->inorder)
-        av_bprintf(bp, ", .inorder = 1");
     av_bprintf(bp, " })");
 }
 

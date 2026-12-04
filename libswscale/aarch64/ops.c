@@ -45,24 +45,39 @@ static_assert(alignof_impl           == alignof(SwsOpImpl),            "SwsOpImp
 /*********************************************************************/
 /* Forward-declare exported functions. */
 #define ENTRY(fname, ...) extern void fname(void);
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    extern void fname(void);                      \
+    extern void fname_inorder(void);
 #include "uops_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
 
-static const struct {
-    void (*func)(void);
+/**
+ * Exported functions, indexed by the kind of core they are scheduled for
+ * (0 for out-of-order, 1 for in-order, see cores.h). ENTRY() functions are
+ * the same on both kinds of cores, while ENTRY_PER_CORE() entries have a
+ * separate variant for each kind.
+ */
+typedef struct SwsAArch64UOpFuncs {
+    void (*func[2])(void);
     SwsAArch64UOpImplParams params;
-} uops_entries[] = {
-#define ENTRY(fname, ...) { .func = fname, .params = __VA_ARGS__ },
+} SwsAArch64UOpFuncs;
+
+static const SwsAArch64UOpFuncs uops_entries[] = {
+#define ENTRY(fname, ...) { .func = { fname, fname }, .params = __VA_ARGS__ },
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    { .func = { fname, fname_inorder }, .params = __VA_ARGS__ },
 #include "uops_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
 };
 
-/* Look up the exported function pointer for the given parameters. */
-static SwsFuncPtr aarch64_lookup(const SwsAArch64UOpImplParams *p)
+/* Look up the exported functions for the given parameters. */
+static const SwsAArch64UOpFuncs *aarch64_lookup(const SwsAArch64UOpImplParams *p)
 {
     for (int i = 0; i < FF_ARRAY_ELEMS(uops_entries); i++)
         if (!memcmp(p, &uops_entries[i].params, sizeof(SwsAArch64UOpImplParams)))
-            return uops_entries[i].func;
+            return &uops_entries[i];
     return NULL;
 }
 
@@ -255,9 +270,10 @@ static int compile_shuffle_ldst_aarch64(SwsContext *ctx, const SwsUOp *uop,
     SwsAArch64UOpImplParams params;
     if (!convert_to_aarch64_ldst(uop, &params))
         return AVERROR(ENOTSUP);
-    SwsOpFunc func = (SwsOpFunc) aarch64_lookup(&params);
-    if (!func)
+    const SwsAArch64UOpFuncs *funcs = aarch64_lookup(&params);
+    if (!funcs)
         return AVERROR(ENOTSUP);
+    SwsOpFunc func = (SwsOpFunc) funcs->func[1]; /* used on in-order cores */
 
     /* The clear value is broadcast to all elements of two vector registers. */
     const SwsShuffleMask *data = &uop->data.shuffle;
@@ -297,10 +313,10 @@ static int compile_shuffle_tbl_aarch64(SwsContext *ctx, const SwsUOp *uop,
 
     SwsAArch64UOpImplParams params = { 0 };
     convert_to_aarch64_impl(uop, 0, &params);
-    params.inorder = inorder;
-    SwsOpFunc func = (SwsOpFunc) aarch64_lookup(&params);
-    if (!func)
+    const SwsAArch64UOpFuncs *funcs = aarch64_lookup(&params);
+    if (!funcs)
         return AVERROR(ENOTSUP);
+    SwsOpFunc func = (SwsOpFunc) funcs->func[inorder];
 
     const SwsShuffleUOp *ipar = &params.par.shuffle;
     SwsAArch64ShuffleLayout l;
@@ -498,16 +514,14 @@ static int compile_chain(SwsContext *ctx, const SwsUOpList *uops, bool inorder,
     for (int i = 0; i < uops->num_ops; i++) {
         SwsAArch64UOpImplParams params = { 0 };
         convert_to_aarch64_impl(&uops->ops[i], block_size, &params);
-        if (has_inorder_variant(&params)) {
-            params.inorder = inorder;
-            if (has_variant)
-                *has_variant = true;
-        }
-        SwsFuncPtr func = aarch64_lookup(&params);
-        if (!func) {
+        const SwsAArch64UOpFuncs *funcs = aarch64_lookup(&params);
+        if (!funcs) {
             ret = AVERROR(ENOTSUP);
             goto error;
         }
+        if (has_variant && funcs->func[0] != funcs->func[1])
+            *has_variant = true;
+        SwsFuncPtr func = funcs->func[inorder];
         SwsImplResult res = { 0 };
         ret = aarch64_setup(&uops->ops[i], &params, &res);
         if (ret < 0)

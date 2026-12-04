@@ -125,17 +125,27 @@ static void *av_dynarray2_add(void **tab_ptr, int *nb_ptr, size_t elem_size,
  */
 typedef struct SwsAArch64UOpEntry {
     const char *name;
+    const char *name_inorder; /* ENTRY_PER_CORE() only (see aarch64/ops.c) */
     SwsAArch64UOpImplParams params;
 } SwsAArch64UOpEntry;
 
 static const SwsAArch64UOpEntry uops_entries[] = {
 #define ENTRY(fname, ...) { .name = #fname, .params = __VA_ARGS__ },
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    { .name = #fname, .name_inorder = #fname_inorder, .params = __VA_ARGS__ },
 #include "uops_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
     { NULL }
 };
 
 #include "uops_asmgen.c"
+
+/* Name of the variant of the function being generated (see s->inorder). */
+static const char *entry_name(const SwsAArch64Context *s, const SwsAArch64UOpEntry *entry)
+{
+    return s->inorder ? entry->name_inorder : entry->name;
+}
 
 /*********************************************************************/
 #define IMPL_PRIV(s) a64op_off(s->impl, AARCH64_IMPL_DATA_OFFSET)
@@ -416,7 +426,7 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64UOpImplPar
         !(p->par.lin.zero & SWS_MASK_OFF(2)),
         !(p->par.lin.zero & SWS_MASK_OFF(3)),
     };
-    const bool interleaved = linear_interleaved(p);
+    const bool interleaved = linear_interleaved(p, s->inorder);
     for (int t = 0; t < (interleaved ? 5 : 1); t++) {
         LOOP_MASK(p, i) {
             int n = 0;
@@ -799,7 +809,7 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
         vconst[l.num_idx] = vslot[first_clr];
     const int num_load = l.num_idx + clear;
 
-    rasm_func_begin(r, entry->name, true, false);
+    rasm_func_begin(r, entry_name(s, entry), true, false);
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(1));
 
     s->extra_regs_count = 0;
@@ -827,13 +837,13 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
      * (measured on Cortex-A76). Kernels that read less would prefetch each
      * line more than once, which costs more than it gains in cache.
      */
-    if (!p->inorder && l.in_bytes >= 64) {
+    if (!s->inorder && l.in_bytes >= 64) {
         for (int i = 0; i < l.in_bytes; i += 64) {
             i_prfm(r, a64prf_pldl1strm(), a64op_off(s->in[0], SHUFFLE_PRFM_DIST + i));
             CMTF("prefetch input + %d", SHUFFLE_PRFM_DIST + i);
         }
     }
-    shuffle_load(s, p->inorder, s->in[0], vin, l.num_in, l.in_bytes);
+    shuffle_load(s, s->inorder, s->in[0], vin, l.num_in, l.in_bytes);
     CMTF("read %d bytes", l.in_bytes);
 
     /**
@@ -858,19 +868,19 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
 
         const int num_full = FFMIN(n, full - k);
         if (num_full)
-            shuffle_store(s, p->inorder, ptr, &vout[k], num_full, 16 * k);
+            shuffle_store(s, s->inorder, ptr, &vout[k], num_full, 16 * k);
         if (num_full < n) {
             /**
              * Never store past the end of the output of this iteration.
              * All tbl instructions have been emitted, so an input vector
              * register can be used as a temporary.
              */
-            if (!p->inorder)
+            if (!s->inorder)
                 i_add(r, ptr, ptr, IMM(16 * full));
             shuffle_store_partial(s, ptr, vout[full], vin[0], l.out_bytes & 15);
         }
     }
-    if (!p->inorder && !(l.out_bytes & 15))
+    if (!s->inorder && !(l.out_bytes & 15))
         i_add(r, ptr, ptr, IMM(l.out_bytes));
     CMTF("write %d bytes", l.out_bytes);
 }
@@ -1012,7 +1022,7 @@ static void asmgen_uop_cps(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
         break;
     }
 
-    rasm_func_begin(r, entry->name, true, !is_read);
+    rasm_func_begin(r, entry_name(s, entry), true, !is_read);
     asmgen_uop_frame(s, is_read ? p->mask : 0, is_write ? p->mask : 0);
 
     /**
@@ -1125,17 +1135,20 @@ static int asmgen(void)
     asmgen_process_cps(&s, SWS_COMP_ELEMS(4));
 
     /* Generate all functions from uops_entries.c using rasm. */
-    const SwsAArch64UOpEntry *entries = uops_entries;
-    while (entries->name) {
-        if (entries->params.uop == SWS_UOP_RW_SHUFFLE && entries->params.ldst.num_in)
-            asmgen_shuffle_ldst(&s, entries++);
-        else if (entries->params.uop == SWS_UOP_RW_SHUFFLE)
-            asmgen_shuffle(&s, entries++);
-        else
-            asmgen_uop_cps(&s, entries++);
-        if (rctx->error) {
-            ret = rctx->error;
-            goto error;
+    for (const SwsAArch64UOpEntry *entry = uops_entries; entry->name; entry++) {
+        /* Generate the variants for both kinds of cores of ENTRY_PER_CORE(). */
+        for (int inorder = 0; inorder <= !!entry->name_inorder; inorder++) {
+            s.inorder = inorder;
+            if (entry->params.uop == SWS_UOP_RW_SHUFFLE && entry->params.ldst.num_in)
+                asmgen_shuffle_ldst(&s, entry);
+            else if (entry->params.uop == SWS_UOP_RW_SHUFFLE)
+                asmgen_shuffle(&s, entry);
+            else
+                asmgen_uop_cps(&s, entry);
+            if (rctx->error) {
+                ret = rctx->error;
+                goto error;
+            }
         }
     }
 

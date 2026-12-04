@@ -1033,7 +1033,7 @@ static void linear_term(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
 static void asmgen_uop_linear(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
                               SwsAArch64UOpRegs *regs)
 {
-    if (linear_interleaved(p)) {
+    if (linear_interleaved(p, s->inorder)) {
         /**
          * Emit the terms round-robin across rows and vector banks, so that
          * consecutive instructions are independent. Each row still
