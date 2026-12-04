@@ -940,11 +940,14 @@ static void linear_pass(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
             int src_j = is_offset ? 4 : (j - 1);
             if (p->par.lin.zero & SWS_MASK(i, src_j))
                 continue;
+            if (is_offset) {
+                /* Offsets have already been loaded. */
+                first = false;
+                continue;
+            }
             RasmOp vsrc = sx[src_j];
             RasmOp vcoeff = regs->linear_vcoeff[i][j];
-            if (first && is_offset) {
-                i_dup (r, dx[i], vcoeff);               CMTF("v%c[%u]  = broadcast(offset[%u]);", cvh, i, i);
-            } else if (first && !is_offset) {
+            if (first) {
                 if (p->par.lin.one & SWS_MASK(i, src_j)) {
                     i_mov16b(r, dx[i], vsrc);           CMTF("v%c[%u]  = vsrc%c[%u];", cvh, i, cvh, src_j);
                 } else if (p->type == SWS_PIXEL_F32) {
