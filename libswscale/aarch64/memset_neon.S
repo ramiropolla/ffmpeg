@@ -32,15 +32,20 @@
 #define dstend  x4
 
 .macro MEMSET_LONG
-        /* Set at least 96 bytes using q0. */
+        /* Set more than 96 bytes using q0. */
         bic             dst, dstin, #15
-        stp             q0, q0, [dstin]
-        sub             count, dstend, dst      /* Count is 16 too large. */
-        sub             count, count, #96       /* Adjust count and bias for loop. */
-0:      stp             q0, q0, [dst, #32]
-        stp             q0, q0, [dst, #64]!
+        str             q0, [dstin]
+        add             dst, dst, #16           /* first 16-byte boundary after dstin */
+        sub             count, dstend, dst
+        sub             count, count, #64       /* bytes left after the next 64 */
+        /* Post-indexed str is faster than stp or offsets on Cortex-A55. */
+0:      str             q0, [dst], #16
+        str             q0, [dst], #16
+        str             q0, [dst], #16
+        str             q0, [dst], #16
         subs            count, count, #64
         b.hi            0b
+        /* Set the last 1..64 bytes. */
         stp             q0, q0, [dstend, #-64]
         stp             q0, q0, [dstend, #-32]
 .endm
