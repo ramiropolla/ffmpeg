@@ -361,7 +361,12 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
      * and compute mask for rows that must be saved before being overwritten.
      */
     SwsCompMask save_mask = 0;
-    bool overwritten[4] = { false, false, false, false };
+    bool overwritten[4] = {
+        !(p->par.lin.zero & SWS_MASK_OFF(0)),
+        !(p->par.lin.zero & SWS_MASK_OFF(1)),
+        !(p->par.lin.zero & SWS_MASK_OFF(2)),
+        !(p->par.lin.zero & SWS_MASK_OFF(3)),
+    };
     int i_coeff = 0;
     LOOP_MASK(p, i) {
         bool first = true;
@@ -370,9 +375,13 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
             int src_j = is_offset ? 4 : (j - 1);
             if (p->par.lin.zero & SWS_MASK(i, src_j))
                 continue;
-            uint8_t vc_i = i_coeff / nelems;
-            uint8_t vc_j = i_coeff & (nelems - 1);
-            RasmOp vcoeff = a64op_elem(vc[vc_i], vc_j);
+            RasmOp vcoeff = rasm_op_none();
+            if (!is_offset) {
+                uint8_t vc_i = i_coeff / nelems;
+                uint8_t vc_j = i_coeff & (nelems - 1);
+                vcoeff = a64op_elem(vc[vc_i], vc_j);
+                i_coeff++;
+            }
             /**
              * The first coefficient of a row is not used as a multiplication
              * operand if it is either an offset (broadcast) or one (move).
@@ -384,7 +393,6 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
                 vcoeff = vint[i_vint++];
             }
             regs->linear_vcoeff[i][j] = vcoeff;
-            i_coeff++;
             first = false;
             if (!is_offset && overwritten[src_j])
                 save_mask |= SWS_COMP(src_j);
@@ -402,6 +410,26 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64OpImplPara
     LOOP_VH(s, save_mask, i) { i_mov16b(r, th[i], sh[i]);  CMTF("vsrch[%u] = vh[%u];", i, i); }
     LOOP      (save_mask, i) { sl[i] = tl[i]; }
     LOOP_VH(s, save_mask, i) { sh[i] = th[i]; }
+
+    /* Load offsets directly into destination vectors. */
+    int count = linear_num_offsets(p);
+    if (count) {
+        RasmOp dl[4];
+        RasmOp dh[4];
+        int offset_i = 0;
+        LOOP_MASK(p, i) {
+            if (p->par.lin.zero & SWS_MASK_OFF(i))
+                continue;
+            dl[offset_i] = regs->dl[i];
+            dh[offset_i] = regs->dh[i];
+            offset_i++;
+        }
+        const int offset = AARCH64_IMPL_DATA_OFFSET + 16 * linear_num_vregs(p);
+        load_regs(s, count, 16, "vl", dl, "offset", s->impl, offset);
+        if (s->use_vh)
+            load_regs(s, count, 16, "vh", dh, "offset", s->impl, offset);
+        asmgen_set_load_cont_node(s);
+    }
 }
 
 static void asmgen_setup_dither(SwsAArch64Context *s, const SwsAArch64OpImplParams *p,

@@ -77,23 +77,29 @@ static int aarch64_setup_linear(const SwsAArch64OpImplParams *p,
     av_assert0(num_vregs <= 4);
     uint8_t coeffs[4 * 16] = { 0 };
 
-    /**
-     * Copy non-zero coefficients, packed in sequential order, offset first.
-     * The same order must be followed in asmgen_op_linear().
-     */
+    /* Copy non-zero coefficients, packed in sequential order. */
     int i_coeff = 0;
     const int size = ff_sws_pixel_type_size(p->type);
     LOOP_MASK(p, i) {
-        for (int j = 0; j < 5; j++) {
-            const int jj = (j == 0) ? 4 : (j - 1);
-            if (!(p->par.lin.zero & SWS_MASK(i, jj))) {
+        for (int j = 0; j < 4; j++) {
+            if (!(p->par.lin.zero & SWS_MASK(i, j))) {
                 memcpy(&coeffs[i_coeff++ * size],
-                       &uop->data.mat4x5[i][jj], size);
+                       &uop->data.mat4x5[i][j], size);
             }
         }
     }
-
     ff_sws_op_priv_pack(res, coeffs, num_vregs * 16);
+
+    /* Broadcast each offset to a full vector register. */
+    LOOP_MASK(p, i) {
+        if (p->par.lin.zero & SWS_MASK_OFF(i))
+            continue;
+        uint8_t offset[16];
+        for (int j = 0; j < 16; j += size)
+            memcpy(&offset[j], &uop->data.mat4x5[i][4], size);
+        SWS_OP_PRIV_PACK(res, offset);
+    }
+
     return 0;
 }
 
