@@ -52,10 +52,52 @@ typedef struct SwsAArch64ShuffleLdSt {
 } SwsAArch64ShuffleLdSt;
 
 /**
+ * Whole-row kernels (the packed shuffles) are compiled with a block size of
+ * 1 and without over-read or over-write, so that the dispatcher calls them
+ * once per slice for whole rows. They process each row in blocks, and the
+ * pixels after the last whole block with one more block that overlaps the
+ * previous one (or, for rows narrower than one block, through a buffer on
+ * the stack). Their private data starts with this header.
+ */
+typedef struct SwsAArch64RowHeader {
+    uint32_t block;     /* pixels per block */
+    uint32_t in_size;   /* input bytes per pixel */
+    uint32_t out_size;  /* output bytes per pixel */
+    uint32_t reserved;
+} SwsAArch64RowHeader;
+
+#define ROW_HEADER_SIZE 16
+
+/**
  * SwsAArch64UOpImplParams describes the parameters for an SwsUOpType
  * uop. It consists of simplified parameters from the SwsUOp structure,
  * with the purpose of being straight-forward to implement and execute.
  */
+/**
+ * Whole-row kernels of the plane loop (see aarch64/ops.c) that are not
+ * uops: copies to several outputs, and 16-bit shifts. Their pixel type is
+ * the output type.
+ */
+typedef enum SwsAArch64RowKind {
+    SWS_AARCH64_ROW_NONE = 0,   /* uop (or packed shuffle) */
+    SWS_AARCH64_ROW_COPY,       /* copy to num_out outputs */
+    SWS_AARCH64_ROW_SHIFT,      /* u16 shifts and byte swaps (flags) */
+} SwsAArch64RowKind;
+
+enum {
+    SWS_AARCH64_SHIFT_U8IN  = 1 << 0,   /* u8 input, zero-extended */
+    SWS_AARCH64_SHIFT_SWAP  = 1 << 1,   /* swap the input bytes */
+    SWS_AARCH64_SHIFT_RIGHT = 1 << 2,   /* logical right shift */
+    SWS_AARCH64_SHIFT_LEFT  = 1 << 3,   /* left shift */
+    SWS_AARCH64_SHIFT_SWAPO = 1 << 4,   /* swap the output bytes */
+};
+
+typedef struct SwsAArch64RowParams {
+    uint8_t kind;       /* SwsAArch64RowKind */
+    uint8_t num_out;    /* outputs written with the same data (0 means 1) */
+    uint8_t flags;      /* SWS_AARCH64_ROW_SHIFT: SWS_AARCH64_SHIFT_* */
+} SwsAArch64RowParams;
+
 typedef struct SwsAArch64UOpImplParams {
     SwsUOpType          uop;
     SwsCompMask         mask;
@@ -63,7 +105,13 @@ typedef struct SwsAArch64UOpImplParams {
     uint8_t block_size;
     SwsUOpParams par;
     SwsAArch64ShuffleLdSt ldst;
+    SwsAArch64RowParams row;    /* whole-row kernels (row.num_out for shuffles too) */
 } SwsAArch64UOpImplParams;
+
+static inline int row_num_out(const SwsAArch64UOpImplParams *p)
+{
+    return p->row.num_out ? p->row.num_out : 1;
+}
 
 /* SwsCompMask-related helpers. */
 #define LOOP(mask, idx)                 \

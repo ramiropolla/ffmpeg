@@ -265,12 +265,38 @@ static int compile_dyn(const SwsCompiledOp *ooo, const SwsCompiledOp *inorder,
     return 0;
 }
 
+/**
+ * Fill in the header of the private data of a whole-row kernel, which is
+ * compiled with a block size of 1 (see SwsAArch64RowHeader).
+ */
+static void row_header(uint8_t *priv, int block, int in_size, int out_size)
+{
+    const SwsAArch64RowHeader hdr = {
+        .block    = block,
+        .in_size  = in_size,
+        .out_size = out_size,
+    };
+    static_assert(sizeof(hdr) == ROW_HEADER_SIZE, "SwsAArch64RowHeader size");
+    memcpy(priv, &hdr, sizeof(hdr));
+}
+
+/* Pixel sizes of a packed shuffle, in bytes */
+static void shuffle_pixel_sizes(const SwsUOp *uop, int *in_size, int *out_size)
+{
+    const SwsShuffleUOp *par = &uop->par.shuffle;
+    const int pixels = uop->data.shuffle.pixels;
+    av_assert0(par->read_size % pixels == 0 && par->write_size % pixels == 0);
+    *in_size  = par->read_size  / pixels;
+    *out_size = par->write_size / pixels;
+}
+
 static int compile_shuffle_ldst_aarch64(SwsContext *ctx, const SwsUOp *uop,
-                                        SwsCompiledOp *out)
+                                        int num_out, SwsCompiledOp *out)
 {
     SwsAArch64UOpImplParams params;
     if (!convert_to_aarch64_ldst(uop, &params))
         return AVERROR(ENOTSUP);
+    params.row.num_out = num_out > 1 ? num_out : 0;
     const SwsAArch64UOpFuncs *funcs = aarch64_lookup(&params);
     if (!funcs)
         return AVERROR(ENOTSUP);
@@ -280,19 +306,21 @@ static int compile_shuffle_ldst_aarch64(SwsContext *ctx, const SwsUOp *uop,
     const SwsShuffleMask *data = &uop->data.shuffle;
     const int size = ff_sws_pixel_type_size(params.type);
     const int64_t clear = shuffle_ldst_clear(data, uop->par.shuffle.write_size / data->pixels, size);
-    uint8_t *priv = av_malloc(32);
+    uint8_t *priv = av_malloc(ROW_HEADER_SIZE + 32);
     if (!priv)
         return AVERROR(ENOMEM);
-    for (int i = 0; i < 32; i++)
-        priv[i] = clear > 0 ? clear >> (8 * (i % size)) : 0;
-
     const int elems = 16 / size;
+    row_header(priv, shuffle_ldst_count(&params.ldst) * elems,
+               params.ldst.num_in * size, params.ldst.num_out * size);
+    for (int i = 0; i < 32; i++)
+        priv[ROW_HEADER_SIZE + i] = clear > 0 ? clear >> (8 * (i % size)) : 0;
+
     *out = (SwsCompiledOp) {
         .func        = func,
         .priv        = priv,
         .free        = av_free,
         .slice_align = 1,
-        .block_size  = shuffle_ldst_count(&params.ldst) * elems,
+        .block_size  = 1, /* whole rows */
         .cpu_flags   = AV_CPU_FLAG_NEON,
     };
 
@@ -308,12 +336,13 @@ static int compile_shuffle_ldst_aarch64(SwsContext *ctx, const SwsUOp *uop,
  * scheduled for in-order or out-of-order cores depending on `inorder`.
  */
 static int compile_shuffle_tbl_aarch64(SwsContext *ctx, const SwsUOp *uop,
-                                       bool inorder, SwsCompiledOp *out)
+                                       int num_out, bool inorder, SwsCompiledOp *out)
 {
     const SwsShuffleUOp *par = &uop->par.shuffle;
 
     SwsAArch64UOpImplParams params = { 0 };
     convert_to_aarch64_impl(uop, 0, &params);
+    params.row.num_out = num_out > 1 ? num_out : 0;
     const SwsAArch64UOpFuncs *funcs = aarch64_lookup(&params);
     if (!funcs)
         return AVERROR(ENOTSUP);
@@ -371,9 +400,13 @@ static int compile_shuffle_tbl_aarch64(SwsContext *ctx, const SwsUOp *uop,
      */
     const bool clear = par->clear;
     av_assert0(stride <= 16);
-    uint8_t *priv = av_mallocz(16 * (l.num_idx + clear));
+    uint8_t *priv = av_mallocz(ROW_HEADER_SIZE + 16 * (l.num_idx + clear));
     if (!priv)
         return AVERROR(ENOMEM);
+    int in_size, out_size;
+    shuffle_pixel_sizes(uop, &in_size, &out_size);
+    row_header(priv, pixels, in_size, out_size);
+    priv += ROW_HEADER_SIZE;
     if (clear) {
         for (int j = 0; j < stride; j++)
             priv[16 * l.num_idx + j] = shuffle[j] < 0 ? clear_vals[j] : 0;
@@ -398,10 +431,10 @@ static int compile_shuffle_tbl_aarch64(SwsContext *ctx, const SwsUOp *uop,
 
     *out = (SwsCompiledOp) {
         .func        = func,
-        .priv        = priv,
+        .priv        = priv - ROW_HEADER_SIZE,
         .free        = av_free,
         .slice_align = 1,
-        .block_size  = pixels,
+        .block_size  = 1, /* whole rows */
         .over_read   = { 0 }, /* partial input vectors are loaded exactly */
         .over_write  = { 0 }, /* partial output vectors are stored exactly */
         .cpu_flags   = AV_CPU_FLAG_NEON,
@@ -414,47 +447,35 @@ static int compile_shuffle_tbl_aarch64(SwsContext *ctx, const SwsUOp *uop,
  * Packed shuffle for in-order or out-of-order cores. For in-order cores,
  * the structured load/store variant is used where it applies.
  */
-static int compile_shuffle_kind(SwsContext *ctx, const SwsUOp *uop,
+static int compile_shuffle_kind(SwsContext *ctx, const SwsUOp *uop, int num_out,
                                 bool inorder, SwsCompiledOp *out)
 {
     if (inorder) {
-        int ret = compile_shuffle_ldst_aarch64(ctx, uop, out);
+        int ret = compile_shuffle_ldst_aarch64(ctx, uop, num_out, out);
         if (ret != AVERROR(ENOTSUP))
             return ret;
     }
-    return compile_shuffle_tbl_aarch64(ctx, uop, inorder, out);
+    return compile_shuffle_tbl_aarch64(ctx, uop, num_out, inorder, out);
 }
 
 /* Compile for both kinds of cores and choose on each call. */
 static int compile_shuffle_per_core(SwsContext *ctx, const SwsUOp *uop,
-                                    SwsCompiledOp *out)
+                                    int num_out, SwsCompiledOp *out)
 {
     SwsCompiledOp inorder;
-    int ret = compile_shuffle_kind(ctx, uop, true, &inorder);
+    int ret = compile_shuffle_kind(ctx, uop, num_out, true, &inorder);
     if (ret < 0)
         return ret;
 
     SwsCompiledOp ooo;
-    ret = compile_shuffle_kind(ctx, uop, false, &ooo);
+    ret = compile_shuffle_kind(ctx, uop, num_out, false, &ooo);
     if (ret < 0) {
         ff_sws_compiled_op_unref(&inorder);
         return ret;
     }
 
+    /* Both variants process whole rows (block size 1) */
     ret = compile_dyn(&ooo, &inorder, out);
-    if (ret == AVERROR(ENOTSUP)) {
-        /**
-         * The structured variant processes a different block size than the
-         * tbl variant, so use the tbl variant for in-order cores instead.
-         */
-        ff_sws_compiled_op_unref(&inorder);
-        ret = compile_shuffle_tbl_aarch64(ctx, uop, true, &inorder);
-        if (ret < 0) {
-            ff_sws_compiled_op_unref(&ooo);
-            return ret;
-        }
-        ret = compile_dyn(&ooo, &inorder, out);
-    }
     if (ret < 0) {
         ff_sws_compiled_op_unref(&inorder);
         ff_sws_compiled_op_unref(&ooo);
@@ -471,15 +492,15 @@ static int compile_shuffle_per_core(SwsContext *ctx, const SwsUOp *uop,
  * compiled_dyn()).
  */
 static int compile_shuffle_aarch64(SwsContext *ctx, const SwsUOp *uop,
-                                   SwsCompiledOp *out)
+                                   int num_out, SwsCompiledOp *out)
 {
     switch (ff_sws_aarch64_compile_mode()) {
     case SWS_AARCH64_CORES_DYNAMIC:
-        return compile_shuffle_per_core(ctx, uop, out);
+        return compile_shuffle_per_core(ctx, uop, num_out, out);
     case SWS_AARCH64_CORES_INORDER:
-        return compile_shuffle_kind(ctx, uop, true, out);
+        return compile_shuffle_kind(ctx, uop, num_out, true, out);
     default:
-        return compile_shuffle_kind(ctx, uop, false, out);
+        return compile_shuffle_kind(ctx, uop, num_out, false, out);
     }
 }
 
@@ -663,7 +684,7 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
 
     if (uops->num_ops == 1 && uops->ops[0].uop == SWS_UOP_RW_SHUFFLE) {
         const SwsUOp *uop = &uops->ops[0];
-        int ret = compile_shuffle_aarch64(ctx, uop, out);
+        int ret = compile_shuffle_aarch64(ctx, uop, 1, out);
         if (ret >= 0) {
             char name[SWS_UOP_NAME_MAX];
             ff_sws_uop_name(uop, name);
@@ -687,17 +708,238 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
 }
 
 /*********************************************************************/
+#include "plane_loop.c"
+
+/**
+ * Plane loop (see plane_loop.c): one pass, compiled with a block size of 1
+ * and no over-write, so that it is called once per slice for whole rows.
+ * Each operation is run for all rows of the slice at once (merged into one
+ * run of pixels where the strides allow it), one at a time, by a function
+ * that processes whole rows (memcpy(), memset() or a whole-row kernel), so
+ * that there is no per-block overhead.
+ */
+typedef struct PlaneOp {
+    enum PlaneKind kind;
+    int in;                 /* index in SwsOpExec.in, or -1 */
+    int out[4];             /* indices in SwsOpExec.out */
+    int num_out;
+    int in_size, out_size;  /* bytes per pixel */
+    uint32_t value;         /* PLANE_MEMSET: value, expanded to 32 bits */
+    SwsCompiledOp comp;     /* whole-row kernel, if any */
+} PlaneOp;
+
+typedef struct PlanesPriv {
+    int num_ops;
+    PlaneOp ops[4];
+} PlanesPriv;
+
+static void planes_free(void *priv)
+{
+    PlanesPriv *p = priv;
+    for (int i = 0; i < p->num_ops; i++)
+        ff_sws_compiled_op_unref(&p->ops[i].comp);
+    av_free(p);
+}
+
+/**
+ * Like ff_sws_merge_rows(), but for planes with different pixel sizes and
+ * several outputs: the rows are merged into one run of pixels if all
+ * planes have the same number of pixels per line.
+ */
+static void merge_plane_rows(const PlaneOp *op, uint8_t *out[4], const uint8_t **in,
+                             const ptrdiff_t out_stride[4], ptrdiff_t in_stride,
+                             size_t *pixels, int *lines)
+{
+    if (*lines <= 1 || out_stride[0] % op->out_size)
+        return;
+    const ptrdiff_t stride_px = out_stride[0] / op->out_size;
+    const size_t abs_px = FFABS(stride_px);
+    if (abs_px * op->out_size > *pixels * op->out_size + SWS_MAX_PADDING)
+        return;
+    for (int i = 1; i < op->num_out; i++) {
+        if (out_stride[i] != out_stride[0])
+            return;
+    }
+    if (*in && (in_stride % op->in_size || in_stride / op->in_size != stride_px))
+        return;
+
+    if (stride_px < 0) {
+        for (int i = 0; i < op->num_out; i++)
+            out[i] += (*lines - 1) * out_stride[i];
+        if (*in)
+            *in += (*lines - 1) * in_stride;
+    }
+    *pixels += (*lines - 1) * abs_px;
+    *lines = 1;
+}
+
+static void run_plane_op(const PlaneOp *op, const SwsOpExec *exec,
+                         size_t pixels, int lines)
+{
+    uint8_t *out[4];
+    ptrdiff_t out_stride[4];
+    for (int i = 0; i < op->num_out; i++) {
+        av_assert1(!exec->out_sub_x[op->out[i]] && !exec->out_sub_y[op->out[i]]);
+        out[i]        = exec->out[op->out[i]];
+        out_stride[i] = exec->out_stride[op->out[i]];
+    }
+    const uint8_t *in = op->in >= 0 ? exec->in[op->in] : NULL;
+    const ptrdiff_t in_stride = op->in >= 0 ? exec->in_stride[op->in] : 0;
+    if (op->kind == PLANE_MEMCPY && op->num_out == 1 && out[0] == in)
+        return; /* plane was already ref'd */
+
+    merge_plane_rows(op, out, &in, out_stride, in_stride, &pixels, &lines);
+
+    if (op->comp.func) {
+        DECLARE_ALIGNED_32(SwsOpExec, row) = {
+            .in      = { in },
+            .in_bump = { in_stride - (ptrdiff_t) pixels * op->in_size },
+        };
+        for (int i = 0; i < op->num_out; i++) {
+            row.out[i]      = out[i];
+            row.out_bump[i] = out_stride[i] - (ptrdiff_t) pixels * op->out_size;
+        }
+        op->comp.func(&row, op->comp.priv, 0, 0, pixels, lines);
+        return;
+    }
+
+    for (int y = 0; y < lines; y++) {
+        uint8_t *dst = out[0] + y * out_stride[0];
+        switch (op->kind) {
+        case PLANE_MEMCPY:
+            memcpy(dst, in + y * in_stride, pixels * op->out_size);
+            break;
+        case PLANE_MEMSET:
+            switch (op->out_size) {
+            case 1: memset(dst, op->value, pixels); break;
+            case 2: ff_sws_memset16_neon((uint16_t *) dst, op->value, pixels); break;
+            case 4: ff_sws_memset32_neon((uint32_t *) dst, op->value, pixels); break;
+            }
+            break;
+        default:
+            av_unreachable("kernels are handled above");
+        }
+    }
+}
+
+static void process_planes(const SwsOpExec *exec, const void *priv,
+                           int bx_start, int y_start, int bx_end, int y_end)
+{
+    const PlanesPriv *p = priv;
+    av_assert1(bx_start == 0 && bx_end == exec->width);
+    for (int i = 0; i < p->num_ops; i++)
+        run_plane_op(&p->ops[i], exec, bx_end, y_end - y_start);
+}
+
+/* Compile the whole-row kernel of a copy or shift (see plan_entry_params()) */
+static int compile_row_kernel(const PlanePlan *plan, SwsCompiledOp *out)
+{
+    SwsAArch64UOpImplParams params;
+    if (!plan_entry_params(plan, &params))
+        return 0;
+    const SwsAArch64UOpFuncs *funcs = aarch64_lookup(&params);
+    if (!funcs)
+        return AVERROR(ENOTSUP);
+
+    uint8_t *priv = av_mallocz(ROW_HEADER_SIZE + 8);
+    if (!priv)
+        return AVERROR(ENOMEM);
+    if (plan->kind == PLANE_SHIFT) {
+        row_header(priv, 32, plan->in_size, plan->out_size);
+        const int32_t amounts[2] = { -plan->rshift, plan->lshift }; /* for ushl */
+        memcpy(priv + ROW_HEADER_SIZE, amounts, sizeof(amounts));
+    } else {
+        row_header(priv, 64 / plan->out_size, plan->in_size, plan->out_size);
+    }
+
+    *out = (SwsCompiledOp) {
+        .func        = (SwsOpFunc) funcs->func[0],
+        .priv        = priv,
+        .free        = av_free,
+        .slice_align = 1,
+        .block_size  = 1, /* whole rows */
+        .cpu_flags   = AV_CPU_FLAG_NEON,
+    };
+    return 0;
+}
+
+static int compile_planes_aarch64(SwsContext *ctx, const SwsOpList *ops,
+                                  SwsUOpFlags flags, SwsCompiledOp *out)
+{
+    PlanePlan plans[4];
+    int num_plans;
+    int ret = plan_plane_loop(ctx, ops, flags, plans, &num_plans);
+    if (ret < 0)
+        return ret;
+
+    PlanesPriv *p = av_mallocz(sizeof(*p));
+    if (!p)
+        return AVERROR(ENOMEM);
+
+    for (int i = 0; i < num_plans; i++) {
+        const PlanePlan *plan = &plans[i];
+        PlaneOp *op = &p->ops[p->num_ops++];
+        *op = (PlaneOp) {
+            .kind     = plan->kind,
+            .in       = plan->in,
+            .num_out  = plan->num_out,
+            .in_size  = plan->in_size,
+            .out_size = plan->out_size,
+            .value    = plan->value,
+        };
+        memcpy(op->out, plan->out, sizeof(op->out));
+
+        if (plan->kind == PLANE_SHUFFLE)
+            ret = compile_shuffle_aarch64(ctx, &plan->shuffle, plan->num_out, &op->comp);
+        else
+            ret = compile_row_kernel(plan, &op->comp);
+        if (ret < 0)
+            goto fail;
+        if (op->comp.func) {
+            av_assert0(op->comp.block_size == 1 && op->comp.slice_align == 1);
+            for (int j = 0; j < 4; j++)
+                av_assert0(!op->comp.over_read[j] && !op->comp.over_write[j]);
+        }
+
+        static const char *const names[] = { "memcpy", "memset", "shuffle", "shift" };
+        av_log(ctx, AV_LOG_VERBOSE, "aarch64 plane loop: in %d -> %d output(s): %s\n",
+               op->in, op->num_out, names[op->kind]);
+    }
+
+    *out = (SwsCompiledOp) {
+        .func        = process_planes,
+        .priv        = p,
+        .free        = planes_free,
+        .slice_align = 1,
+        .block_size  = 1,
+        .cpu_flags   = AV_CPU_FLAG_NEON,
+    };
+    return 0;
+
+fail:
+    planes_free(p);
+    return ret;
+}
+
+/*********************************************************************/
 static int compile_ops_aarch64(SwsContext *ctx, const SwsOpList *ops,
                                SwsCompiledOp *out)
 {
-    SwsUOpList *uops = ff_sws_uop_list_alloc();
-    if (!uops)
-        return AVERROR(ENOMEM);
-
     SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB |
                         SWS_UOP_FLAG_MEMSET;
     if (!(ctx->flags & SWS_BITEXACT))
         flags |= SWS_UOP_FLAG_FMA;
+
+    if (av_get_cpu_flags() & AV_CPU_FLAG_NEON) {
+        int ret = compile_planes_aarch64(ctx, ops, flags, out);
+        if (ret != AVERROR(ENOTSUP))
+            return ret;
+    }
+
+    SwsUOpList *uops = ff_sws_uop_list_alloc();
+    if (!uops)
+        return AVERROR(ENOMEM);
+
     int ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret < 0)
         goto error;

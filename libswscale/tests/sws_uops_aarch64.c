@@ -32,6 +32,7 @@
 #include "libswscale/ops_dispatch.h"
 
 #include "libswscale/aarch64/uops_impl_conv.c"
+#include "libswscale/aarch64/plane_loop.c"
 
 #ifdef _WIN32
 #include <io.h>
@@ -126,6 +127,12 @@ static int aarch64_uop_impl_cmp(const void *a, const void *b)
 
     if (pa->uop != pb->uop)
         return (int) pa->uop - pb->uop;
+    if (pa->row.kind != pb->row.kind)
+        return (int) pa->row.kind - pb->row.kind;
+    if (pa->row.num_out != pb->row.num_out)
+        return (int) pa->row.num_out - pb->row.num_out;
+    if (pa->row.flags != pb->row.flags)
+        return (int) pa->row.flags - pb->row.flags;
 
     switch (pa->uop) {
     case SWS_UOP_PERMUTE:
@@ -242,14 +249,36 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     struct EnumPriv *s = ctx->opaque;
     int ret;
 
-    SwsUOpList *uops = ff_sws_uop_list_alloc();
-    if (!uops)
-        return AVERROR(ENOMEM);
-
     SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB |
                         SWS_UOP_FLAG_MEMSET;
     if (!(ctx->flags & SWS_BITEXACT))
         flags |= SWS_UOP_FLAG_FMA;
+
+    /* Whole-row kernels of the plane loop (see aarch64/plane_loop.c) */
+    PlanePlan plans[4];
+    int num_plans;
+    ret = plan_plane_loop(ctx, ops, flags, plans, &num_plans);
+    if (ret < 0 && ret != AVERROR(ENOTSUP))
+        return ret;
+    for (int i = 0; ret >= 0 && i < num_plans; i++) {
+        SwsAArch64UOpImplParams params;
+        if (!plan_entry_params(&plans[i], &params))
+            continue;
+        ret = aarch64_collect_uop(&params, s);
+        if (ret >= 0 && plans[i].kind == PLANE_SHUFFLE &&
+            convert_to_aarch64_ldst(&plans[i].shuffle, &params)) {
+            /* Structured variant (used on in-order cores) */
+            params.row.num_out = plans[i].num_out > 1 ? plans[i].num_out : 0;
+            ret = aarch64_collect_uop(&params, s);
+        }
+        if (ret < 0)
+            return ret;
+    }
+
+    SwsUOpList *uops = ff_sws_uop_list_alloc();
+    if (!uops)
+        return AVERROR(ENOMEM);
+
     ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret == AVERROR(ENOTSUP)) {
         ret = 0;
@@ -375,6 +404,7 @@ static const char pixel_type_names[SWS_PIXEL_TYPE_NB][4] = {
 };
 
 static const char uop_types[SWS_UOP_TYPE_NB][32] = {
+    [SWS_UOP_INVALID       ] = "SWS_UOP_INVALID",
     [SWS_UOP_READ_BIT      ] = "SWS_UOP_READ_BIT",
     [SWS_UOP_READ_NIBBLE   ] = "SWS_UOP_READ_NIBBLE",
     [SWS_UOP_READ_PACKED   ] = "SWS_UOP_READ_PACKED",
@@ -408,6 +438,7 @@ static const char uop_types[SWS_UOP_TYPE_NB][32] = {
 };
 
 static const char pixel_types[SWS_PIXEL_TYPE_NB][32] = {
+    [SWS_PIXEL_NONE] = "SWS_PIXEL_NONE",
     [SWS_PIXEL_U8 ] = "SWS_PIXEL_U8",
     [SWS_PIXEL_U16] = "SWS_PIXEL_U16",
     [SWS_PIXEL_U32] = "SWS_PIXEL_U32",
@@ -424,7 +455,17 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
 
     char func_name[64];
     snprintf(func_name, sizeof(func_name), "ff_sws_%s", uop_type_names[params->uop]);
-    switch (params->uop) {
+    if (params->row.kind == SWS_AARCH64_ROW_COPY) {
+        snprintf(func_name, sizeof(func_name), "ff_sws_row_copy");
+    } else if (params->row.kind == SWS_AARCH64_ROW_SHIFT) {
+        const int f = params->row.flags;
+        snprintf(func_name, sizeof(func_name), "ff_sws_row_shift_%s%s%s%s%s",
+                 f & SWS_AARCH64_SHIFT_U8IN  ? "u8_" : "u16_",
+                 f & SWS_AARCH64_SHIFT_SWAP  ? "s" : "",
+                 f & SWS_AARCH64_SHIFT_RIGHT ? "r" : "",
+                 f & SWS_AARCH64_SHIFT_LEFT  ? "l" : "",
+                 f & SWS_AARCH64_SHIFT_SWAPO ? "o" : "");
+    } else switch (params->uop) {
     case SWS_UOP_PERMUTE:
     case SWS_UOP_COPY:
         av_strlcatf(func_name, sizeof(func_name), "_%012" PRIx64, move_to_mask(&par->move));
@@ -469,7 +510,9 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
             av_strlcatf(func_name, sizeof(func_name), "_lane%u", params->block_size);
         break;
     }
-    if (params->uop != SWS_UOP_RW_SHUFFLE) {
+    if (params->row.num_out)
+        av_strlcatf(func_name, sizeof(func_name), "_x%u", params->row.num_out);
+    if (params->uop != SWS_UOP_RW_SHUFFLE && !params->row.kind) {
         /* For the shuffle, the mask is always the same, and the type is in the name if it varies. */
         av_strlcatf(func_name, sizeof(func_name), "_%u_%s_%04x",
                     params->block_size, pixel_type_names[params->type], nibble_mask(params->mask));
@@ -549,6 +592,15 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
                        ldst->src[0], ldst->src[1], ldst->src[2], ldst->src[3]);
         }
         break;
+    }
+    if (params->row.kind || params->row.num_out) {
+        static const char *const kinds[] = {
+            [SWS_AARCH64_ROW_NONE ] = "SWS_AARCH64_ROW_NONE",
+            [SWS_AARCH64_ROW_COPY ] = "SWS_AARCH64_ROW_COPY",
+            [SWS_AARCH64_ROW_SHIFT] = "SWS_AARCH64_ROW_SHIFT",
+        };
+        av_bprintf(bp, ", .row = { .kind = %s, .num_out = %u, .flags = 0x%x }",
+                   kinds[params->row.kind], params->row.num_out, params->row.flags);
     }
     av_bprintf(bp, " })");
 }
