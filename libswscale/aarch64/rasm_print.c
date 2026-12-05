@@ -323,6 +323,7 @@ static const char insn_names[AARCH64_INSN_NB][8] = {
     [AARCH64_INSN_ST4   ] = "st4",
     [AARCH64_INSN_STP   ] = "stp",
     [AARCH64_INSN_STR   ] = "str",
+    [AARCH64_INSN_STRB  ] = "strb",
     [AARCH64_INSN_SUB   ] = "sub",
     [AARCH64_INSN_SUBS  ] = "subs",
     [AARCH64_INSN_TBL   ] = "tbl",
