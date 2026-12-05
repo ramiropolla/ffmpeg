@@ -273,6 +273,7 @@ typedef enum AArch64InsnId {
     AARCH64_INSN_ST4,
     AARCH64_INSN_STP,
     AARCH64_INSN_STR,
+    AARCH64_INSN_STRB,
     AARCH64_INSN_SUB,
     AARCH64_INSN_SUBS,
     AARCH64_INSN_TBL,
@@ -611,6 +612,7 @@ static inline RasmOp a64cond_nv(void) { return a64op_cond(AARCH64_COND_NV); }
 #define i_st4(rctx,    op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_ST4,    op0, op1, OPN, OPN)
 #define i_stp(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_STP,    op0, op1, op2, OPN)
 #define i_str(rctx,    op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_STR,    op0, op1, OPN, OPN)
+#define i_strb(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_STRB,   op0, op1, OPN, OPN)
 #define i_sub(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_SUB,    op0, op1, op2, OPN)
 #define i_subs(rctx,   op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_SUBS,   op0, op1, op2, OPN)
 #define i_tbl(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_TBL,    op0, op1, op2, OPN)
