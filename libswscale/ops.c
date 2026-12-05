@@ -40,10 +40,11 @@ extern const SwsOpBackend backend_spirv;
 #endif
 
 const SwsOpBackend * const ff_sws_op_backends[] = {
-    &backend_murder,
 #if ARCH_AARCH64 && HAVE_NEON
-    &backend_aarch64,
-#elif ARCH_X86_64 && HAVE_X86ASM
+    &backend_aarch64, /* handles everything the memcpy backend does */
+#endif
+    &backend_murder,
+#if ARCH_X86_64 && HAVE_X86ASM
     &backend_x86,
 #endif
     &backend_c,
