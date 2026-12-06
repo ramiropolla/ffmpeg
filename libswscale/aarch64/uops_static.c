@@ -138,13 +138,17 @@ static const SwsAArch64UOpEntry uops_entries[] = {
 
 typedef struct SwsAArch64TwiddleEntry {
     const char *name;
+    const char *name_inorder; /* ENTRY_PER_CORE() only (see aarch64/twiddle.c) */
     SwsAArch64TwiddleParams params;
 } SwsAArch64TwiddleEntry;
 
 static const SwsAArch64TwiddleEntry twiddle_entries[] = {
 #define ENTRY(fname, ...) { .name = #fname, .params = __VA_ARGS__ },
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    { .name = #fname, .name_inorder = #fname_inorder, .params = __VA_ARGS__ },
 #include "twiddle_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
     { NULL }
 };
 

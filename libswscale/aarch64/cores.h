@@ -94,6 +94,18 @@ SwsAArch64CoreMode ff_sws_aarch64_compile_mode(void);
 unsigned ff_sws_aarch64_current_cpu(void);
 #endif
 
+struct SwsCompiledOp;
+
+/**
+ * Combine the compiled ops for out-of-order and in-order cores into one,
+ * which runs the variant for the kind of the current core on each call
+ * (SWS_AARCH64_CORES_DYNAMIC mode). On success, the references to `ooo`
+ * and `inorder` are taken over. Both must have the same block size.
+ */
+int ff_sws_aarch64_compile_dyn(const struct SwsCompiledOp *ooo,
+                               const struct SwsCompiledOp *inorder,
+                               struct SwsCompiledOp *out);
+
 /**
  * Whether the calling thread is running on an in-order core. Only valid in
  * SWS_AARCH64_CORES_DYNAMIC mode. The thread may be migrated right after

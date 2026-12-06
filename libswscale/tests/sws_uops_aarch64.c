@@ -562,9 +562,15 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     if (p->num_out > 1)
         av_strlcatf(func_name, sizeof(func_name), "_x%u", p->num_out);
 
-    char name[sizeof(func_name) + 8];
+    char name[sizeof(func_name) + 8], name_inorder[sizeof(func_name) + 16];
     snprintf(name, sizeof(name), "%s_neon,", func_name);
-    av_bprintf(bp, "ENTRY(%-*s", FUNC_NAME_WIDTH, name);
+    if (twiddle_has_inorder_variant(p)) {
+        snprintf(name_inorder, sizeof(name_inorder), "%s_inorder_neon,", func_name);
+        av_bprintf(bp, "ENTRY_PER_CORE(%-*s %-*s",
+                   FUNC_NAME_WIDTH, name, FUNC_NAME_WIDTH + 8, name_inorder);
+    } else {
+        av_bprintf(bp, "ENTRY(%-*s", FUNC_NAME_WIDTH, name);
+    }
     av_bprintf(bp, " { .kind = %s, .num_out = %u", kinds[p->kind], p->num_out);
     switch (p->kind) {
     case SWS_TWIDDLE_TBL:

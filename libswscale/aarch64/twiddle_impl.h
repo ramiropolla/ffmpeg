@@ -70,6 +70,15 @@ typedef struct SwsAArch64TwiddleParams {
 } SwsAArch64TwiddleParams;
 
 /**
+ * Whether the kernel has a separate variant scheduled for in-order cores
+ * (listed with ENTRY_PER_CORE() in twiddle_entries.c).
+ */
+static inline bool twiddle_has_inorder_variant(const SwsAArch64TwiddleParams *p)
+{
+    return p->kind == SWS_TWIDDLE_TBL;
+}
+
+/**
  * Layout of the SWS_UOP_RW_SHUFFLE functions. The shuffle pattern from the
  * uop is repeated for as many groups as fit in SHUFFLE_MAX_BYTES of input
  * and output, which are then loaded into (at most) 8 input vector

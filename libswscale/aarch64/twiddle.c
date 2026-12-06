@@ -42,25 +42,38 @@
 #include "../ops_internal.h"
 #include "../uops.h"
 
+#include "cores.h"
 #include "twiddle_plan.c"
 #include "twiddle_conv.c"
 
 /*********************************************************************/
 /* Forward-declare exported functions. */
 #define ENTRY(fname, ...) extern void fname(void);
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    extern void fname(void);                      \
+    extern void fname_inorder(void);
 #include "twiddle_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
 
-/* Exported functions */
+/**
+ * Exported functions, indexed by the kind of core they are scheduled for
+ * (0 for out-of-order, 1 for in-order, see cores.h). ENTRY() functions are
+ * the same on both kinds of cores, while ENTRY_PER_CORE() entries have a
+ * separate variant for each kind.
+ */
 typedef struct SwsAArch64TwiddleFuncs {
-    void (*func)(void);
+    void (*func[2])(void);
     SwsAArch64TwiddleParams params;
 } SwsAArch64TwiddleFuncs;
 
 static const SwsAArch64TwiddleFuncs twiddle_entries[] = {
-#define ENTRY(fname, ...) { .func = fname, .params = __VA_ARGS__ },
+#define ENTRY(fname, ...) { .func = { fname, fname }, .params = __VA_ARGS__ },
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    { .func = { fname, fname_inorder }, .params = __VA_ARGS__ },
 #include "twiddle_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
 };
 
 /* Look up the exported functions for the given parameters. */
@@ -115,12 +128,13 @@ static void shuffle_pixel_sizes(const SwsUOp *uop, int *in_size, int *out_size)
 }
 
 /**
- * Packed shuffle with tbl. The tbl indices (and the clear values) are kept
- * in vector registers for the whole call. See shuffle_layout() in
- * twiddle_impl.h for more details.
+ * tbl kernel. The tbl indices (and the clear values) are kept in vector
+ * registers for the whole call. See shuffle_layout() in twiddle_impl.h for
+ * more details. The kernel is scheduled for in-order or out-of-order cores
+ * depending on `inorder`.
  */
-static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop,
-                           int num_out, SwsCompiledOp *out)
+static int compile_shuffle_tbl(SwsContext *ctx, const SwsUOp *uop,
+                               int num_out, bool inorder, SwsCompiledOp *out)
 {
     const SwsShuffleUOp *par = &uop->par.shuffle;
 
@@ -210,8 +224,44 @@ static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop,
         }
     }
 
-    *out = row_kernel((SwsOpFunc) funcs->func, priv);
+    *out = row_kernel((SwsOpFunc) funcs->func[inorder], priv);
     return 0;
+}
+
+/**
+ * Packed shuffle, for the kinds of cores that the thread may run on (see
+ * cores.h); on systems with both kinds, chosen on each call.
+ */
+static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop, int num_out,
+                           SwsCompiledOp *out)
+{
+    switch (ff_sws_aarch64_compile_mode()) {
+    case SWS_AARCH64_CORES_INORDER:
+        return compile_shuffle_tbl(ctx, uop, num_out, true, out);
+    case SWS_AARCH64_CORES_DYNAMIC:
+        break;
+    default:
+        return compile_shuffle_tbl(ctx, uop, num_out, false, out);
+    }
+
+    SwsCompiledOp inorder;
+    int ret = compile_shuffle_tbl(ctx, uop, num_out, true, &inorder);
+    if (ret < 0)
+        return ret;
+
+    SwsCompiledOp ooo;
+    ret = compile_shuffle_tbl(ctx, uop, num_out, false, &ooo);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&inorder);
+        return ret;
+    }
+
+    ret = ff_sws_aarch64_compile_dyn(&ooo, &inorder, out);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&inorder);
+        ff_sws_compiled_op_unref(&ooo);
+    }
+    return ret;
 }
 
 /*********************************************************************/
@@ -231,7 +281,7 @@ static int compile_row(const PlanePlan *plan, SwsCompiledOp *out)
         return AVERROR(ENOMEM);
     row_header(priv, 64 / plan->out_size, plan->in_size, plan->out_size);
 
-    *out = row_kernel((SwsOpFunc) funcs->func, priv);
+    *out = row_kernel((SwsOpFunc) funcs->func[0], priv);
     return 0;
 }
 

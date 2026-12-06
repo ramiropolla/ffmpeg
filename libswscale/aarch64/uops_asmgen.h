@@ -43,6 +43,9 @@ typedef struct SwsAArch64UOpRegs {
 typedef struct SwsAArch64Context {
     RasmContext *rctx;
 
+    /* The function being generated is the variant for in-order cores. */
+    bool inorder;
+
     /* SwsOpFunc arguments. */
     RasmOp exec;
     RasmOp impl;
