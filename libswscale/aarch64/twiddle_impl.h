@@ -52,9 +52,19 @@ typedef struct SwsAArch64RowHeader {
 typedef enum SwsAArch64TwiddleKind {
     SWS_TWIDDLE_NONE = 0,
     SWS_TWIDDLE_COPY,   /* copy to num_out outputs (several outputs only) */
+    SWS_TWIDDLE_SHIFT,  /* 16-bit shifts and byte swaps (flags) */
     SWS_TWIDDLE_TBL,    /* packed shuffle with tbl */
     SWS_TWIDDLE_LDST,   /* packed shuffle with ldN/stN (in-order cores only) */
 } SwsAArch64TwiddleKind;
+
+/* Flags of SWS_TWIDDLE_SHIFT, applied in this order */
+enum {
+    SWS_TWIDDLE_SHIFT_U8IN  = 1 << 0,   /* u8 input, zero-extended */
+    SWS_TWIDDLE_SHIFT_SWAP  = 1 << 1,   /* swap the input bytes */
+    SWS_TWIDDLE_SHIFT_RIGHT = 1 << 2,   /* logical right shift */
+    SWS_TWIDDLE_SHIFT_LEFT  = 1 << 3,   /* left shift */
+    SWS_TWIDDLE_SHIFT_SWAPO = 1 << 4,   /* swap the output bytes */
+};
 
 /**
  * Parameters for the structured load/store variant of SWS_UOP_RW_SHUFFLE
@@ -77,6 +87,7 @@ typedef struct SwsAArch64TwiddleParams {
     uint8_t kind;           /* SwsAArch64TwiddleKind */
     uint8_t num_out;        /* outputs written with the same data */
     uint8_t type;           /* LDST: element type (SwsPixelType) */
+    uint8_t flags;          /* SHIFT: SWS_TWIDDLE_SHIFT_* */
     uint8_t clear;          /* TBL: whether any clear value is nonzero */
     uint8_t read_size;      /* TBL: input bytes per group */
     uint8_t write_size;     /* TBL: output bytes per group */

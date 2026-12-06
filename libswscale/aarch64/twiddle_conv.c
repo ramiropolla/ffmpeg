@@ -222,9 +222,9 @@ static bool twiddle_params_ldst(const SwsUOp *uop, int num_out,
 }
 
 /**
- * Parameters of the kernel of a copy plan (see twiddle_plan.c). Returns false
- * if the plan needs no kernel (memset, and copies to a single output,
- * which use libc).
+ * Parameters of the kernel of a copy or shift plan (see twiddle_plan.c).
+ * Returns false if the plan needs no kernel (memset, and copies to a
+ * single output, which use libc).
  */
 static bool twiddle_params_row(const PlanePlan *plan, SwsAArch64TwiddleParams *p)
 {
@@ -235,6 +235,14 @@ static bool twiddle_params_row(const PlanePlan *plan, SwsAArch64TwiddleParams *p
         if (plan->num_out == 1)
             return false;
         p->kind = SWS_TWIDDLE_COPY;
+        return true;
+    case PLANE_SHIFT:
+        p->kind  = SWS_TWIDDLE_SHIFT;
+        p->flags = (plan->u8_in    ? SWS_TWIDDLE_SHIFT_U8IN  : 0) |
+                   (plan->swap_in  ? SWS_TWIDDLE_SHIFT_SWAP  : 0) |
+                   (plan->rshift   ? SWS_TWIDDLE_SHIFT_RIGHT : 0) |
+                   (plan->lshift   ? SWS_TWIDDLE_SHIFT_LEFT  : 0) |
+                   (plan->swap_out ? SWS_TWIDDLE_SHIFT_SWAPO : 0);
         return true;
     default:
         return false;

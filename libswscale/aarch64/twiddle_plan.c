@@ -27,10 +27,11 @@
  * The twiddle backend handles operation lists in which every output bit is
  * a copy of an input bit or a constant (no arithmetic), and in which each
  * output plane depends on at most one input plane. The operation on each
- * plane is one of: copy, memset, or packed shuffle (byte rearrangements,
- * including byte swaps and byte-aligned shifts). Output planes that are
- * computed by the same operation from the same input plane are grouped, so
- * that the input is read only once.
+ * plane is one of: copy, memset, packed shuffle (byte rearrangements,
+ * including byte swaps and byte-aligned shifts), or 16-bit shifts with
+ * optional byte swaps. Output planes that are computed by the same
+ * operation from the same input plane are grouped, so that the input is
+ * read only once.
  *
  * Requires the libswscale internal headers (ops_internal.h, uops.h).
  */
@@ -39,6 +40,7 @@ enum PlaneKind {
     PLANE_COPY,     /* copy the input plane */
     PLANE_MEMSET,   /* set all elements to a constant */
     PLANE_SHUFFLE,  /* packed shuffle (SWS_UOP_RW_SHUFFLE) */
+    PLANE_SHIFT,    /* u16 shifts and byte swaps */
 };
 
 typedef struct PlanePlan {
@@ -54,6 +56,14 @@ typedef struct PlanePlan {
 
     /* PLANE_SHUFFLE */
     SwsUOp shuffle;
+
+    /**
+     * PLANE_SHIFT: read u16 (or u8, zero-extended), optionally swap the
+     * bytes, shift right (logical), shift left, optionally swap the bytes,
+     * write u16. A shift amount of 0 means no shift.
+     */
+    bool u8_in, swap_in, swap_out;
+    int rshift, lshift;
 } PlanePlan;
 
 /* Index of frame plane `plane` among the first `n` entries of `planes` */
@@ -82,6 +92,61 @@ static int plan_match_memset(const SwsUOpList *uops, PlanePlan *plan)
 
     plan->kind  = PLANE_MEMSET;
     plan->value = clear->data.vec4[0].u32;
+    return 0;
+}
+
+/**
+ * Match uop lists of the form: read u16 (or read u8 + to_u16), [swap],
+ * [rshift], [lshift], [swap], write u16, all on the first component.
+ * Shifts by whole bytes are turned into packed shuffles by the uop
+ * optimizer, which are faster, so they are never matched here.
+ */
+static int plan_match_shift(const SwsUOpList *uops, PlanePlan *plan)
+{
+    const SwsUOp *u = uops->ops;
+    const SwsUOp *end = u + uops->num_ops;
+    const SwsCompMask x = SWS_COMP_ELEMS(1);
+    PlanePlan p = *plan;
+
+    if (u == end || u->uop != SWS_UOP_READ_PLANAR || u->mask != x)
+        return AVERROR(ENOTSUP);
+    if (u->type == SWS_PIXEL_U8) {
+        u++;
+        if (u == end || u->uop != SWS_UOP_TO_U16 || u->type != SWS_PIXEL_U8 ||
+            u->mask != x)
+            return AVERROR(ENOTSUP);
+        p.u8_in = true;
+    } else if (u->type != SWS_PIXEL_U16) {
+        return AVERROR(ENOTSUP);
+    }
+    u++;
+
+#define NEXT_IS(UOP) (u < end && u->uop == (UOP) && u->type == SWS_PIXEL_U16 && \
+                      u->mask == x)
+    if (!p.u8_in && NEXT_IS(SWS_UOP_SWAP_BYTES)) {
+        p.swap_in = true;
+        u++;
+    }
+    if (NEXT_IS(SWS_UOP_RSHIFT)) {
+        p.rshift = u->par.shift.amount;
+        u++;
+    }
+    if (NEXT_IS(SWS_UOP_LSHIFT)) {
+        p.lshift = u->par.shift.amount;
+        u++;
+    }
+    if (NEXT_IS(SWS_UOP_SWAP_BYTES)) {
+        p.swap_out = true;
+        u++;
+    }
+    if (!NEXT_IS(SWS_UOP_WRITE_PLANAR) || u + 1 != end)
+        return AVERROR(ENOTSUP);
+#undef NEXT_IS
+
+    if ((!p.rshift && !p.lshift) || (!(p.rshift & 7) && !(p.lshift & 7)))
+        return AVERROR(ENOTSUP); /* packed shuffle */
+    p.kind = PLANE_SHIFT;
+    *plan = p;
     return 0;
 }
 
@@ -122,7 +187,8 @@ static int plan_plane(SwsContext *ctx, const SwsOpList *ops, SwsUOpFlags flags,
     if (uops->num_ops == 1 && uop->uop == SWS_UOP_RW_SHUFFLE) {
         plan->kind    = PLANE_SHUFFLE;
         plan->shuffle = *uop;
-    } else if (plan_match_memset(uops, plan) < 0) {
+    } else if (plan_match_memset(uops, plan) < 0 &&
+               plan_match_shift(uops, plan) < 0) {
         av_log(ctx, AV_LOG_VERBOSE, "No twiddle plan for uops:\n");
         ff_sws_uop_list_print(ctx, AV_LOG_VERBOSE, uops);
         ret = AVERROR(ENOTSUP);
@@ -145,6 +211,10 @@ static bool plan_same(const PlanePlan *a, const PlanePlan *b)
         return !ff_sws_uop_cmp(&a->shuffle, &b->shuffle) &&
                !memcmp(&a->shuffle.data.shuffle, &b->shuffle.data.shuffle,
                        sizeof(a->shuffle.data.shuffle));
+    case PLANE_SHIFT:
+        return a->u8_in == b->u8_in && a->swap_in == b->swap_in &&
+               a->swap_out == b->swap_out &&
+               a->rshift == b->rshift && a->lshift == b->lshift;
     default:
         return false;
     }

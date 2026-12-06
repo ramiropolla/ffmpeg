@@ -20,9 +20,9 @@
 
 /**
  * AArch64 twiddle backend: conversions in which every output bit is a copy
- * of an input bit or a constant, with each output plane depending on at
- * most one input plane. Conversions with arithmetic are left to the CPS
- * backend (ops.c).
+ * of an input bit or a constant (copies, memsets, packed shuffles, byte
+ * swaps and shifts), with each output plane depending on at most one input
+ * plane. Conversions with arithmetic are left to the CPS backend (ops.c).
  *
  * The operation list is split into one operation per output plane (see
  * twiddle_plan.c), and the operations are run one at a time, each for all
@@ -310,7 +310,7 @@ static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop, int num_out,
 }
 
 /*********************************************************************/
-/* Copies to several outputs */
+/* Copies to several outputs, and shifts */
 
 static int compile_row(const PlanePlan *plan, SwsCompiledOp *out)
 {
@@ -321,10 +321,16 @@ static int compile_row(const PlanePlan *plan, SwsCompiledOp *out)
     if (!funcs)
         return AVERROR(ENOTSUP);
 
-    uint8_t *priv = av_mallocz(ROW_HEADER_SIZE);
+    uint8_t *priv = av_mallocz(ROW_HEADER_SIZE + 8);
     if (!priv)
         return AVERROR(ENOMEM);
-    row_header(priv, 64 / plan->out_size, plan->in_size, plan->out_size);
+    if (plan->kind == PLANE_SHIFT) {
+        row_header(priv, 32, plan->in_size, plan->out_size);
+        const int32_t amounts[2] = { -plan->rshift, plan->lshift }; /* for ushl */
+        memcpy(priv + ROW_HEADER_SIZE, amounts, sizeof(amounts));
+    } else {
+        row_header(priv, 64 / plan->out_size, plan->in_size, plan->out_size);
+    }
 
     *out = row_kernel((SwsOpFunc) funcs->func[0], priv);
     return 0;
@@ -513,7 +519,7 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
                 av_assert0(!op->comp.over_read[j] && !op->comp.over_write[j]);
         }
 
-        static const char *const names[] = { "copy", "memset", "shuffle" };
+        static const char *const names[] = { "copy", "memset", "shuffle", "shift" };
         av_log(ctx, AV_LOG_VERBOSE, "twiddle: in %d -> %d output(s): %s\n",
                op->in, op->num_out, names[op->kind]);
     }
