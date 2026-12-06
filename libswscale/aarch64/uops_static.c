@@ -126,13 +126,17 @@ static void *av_dynarray2_add(void **tab_ptr, int *nb_ptr, size_t elem_size,
  */
 typedef struct SwsAArch64UOpEntry {
     const char *name;
+    const char *name_inorder; /* ENTRY_PER_CORE() only (see aarch64/ops.c) */
     SwsAArch64UOpImplParams params;
 } SwsAArch64UOpEntry;
 
 static const SwsAArch64UOpEntry uops_entries[] = {
 #define ENTRY(fname, ...) { .name = #fname, .params = __VA_ARGS__ },
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    { .name = #fname, .name_inorder = #fname_inorder, .params = __VA_ARGS__ },
 #include "uops_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
     { NULL }
 };
 
@@ -149,6 +153,12 @@ static const SwsAArch64TwiddleEntry twiddle_entries[] = {
 };
 
 #include "uops_asmgen.c"
+
+/* Name of the variant of the function being generated (see s->inorder). */
+static const char *entry_name(const SwsAArch64Context *s, const SwsAArch64UOpEntry *entry)
+{
+    return s->inorder ? entry->name_inorder : entry->name;
+}
 
 /*********************************************************************/
 #define IMPL_PRIV(s) a64op_off(s->impl, AARCH64_IMPL_DATA_OFFSET)
@@ -653,7 +663,7 @@ static void asmgen_uop_cps(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
         break;
     }
 
-    rasm_func_begin(r, entry->name, true, !is_read);
+    rasm_func_begin(r, entry_name(s, entry), true, !is_read);
     asmgen_uop_frame(s, is_read ? p->mask : 0, is_write ? p->mask : 0);
 
     /**
@@ -757,9 +767,13 @@ static void asmgen_cps(SwsAArch64Context *s)
 
     /* Generate all functions from uops_entries.c using rasm. */
     for (const SwsAArch64UOpEntry *entry = uops_entries; entry->name; entry++) {
-        asmgen_uop_cps(s, entry);
-        if (s->rctx->error)
-            return;
+        /* Generate the variants for both kinds of cores of ENTRY_PER_CORE(). */
+        for (int inorder = 0; inorder <= !!entry->name_inorder; inorder++) {
+            s->inorder = inorder;
+            asmgen_uop_cps(s, entry);
+            if (s->rctx->error)
+                return;
+        }
     }
 }
 

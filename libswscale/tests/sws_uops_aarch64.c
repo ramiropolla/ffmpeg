@@ -453,7 +453,7 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
 
     const SwsUOpParams *par = &params->par;
 
-    char func_name[FUNC_NAME_WIDTH + 2];
+    char func_name[64];
     snprintf(func_name, sizeof(func_name), "ff_sws_%s", uop_type_names[params->uop]);
     switch (params->uop) {
     case SWS_UOP_PERMUTE:
@@ -485,7 +485,7 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
         av_strlcatf(func_name, sizeof(func_name), "_%04x_%u", dither_to_mask(params, &par->dither), par->dither.size_log2);
         break;
     }
-    av_strlcatf(func_name, sizeof(func_name), "_%u_%s_%04x_neon,",
+    av_strlcatf(func_name, sizeof(func_name), "_%u_%s_%04x",
                 params->block_size, pixel_type_names[params->type], nibble_mask(params->mask));
 
     char uop_name[UOP_NAME_WIDTH + 2];
@@ -494,8 +494,21 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
     char type_name[TYPE_NAME_WIDTH + 2];
     snprintf(type_name, sizeof(type_name), "%s,", pixel_types[params->type]);
 
-    av_bprintf(bp, "ENTRY(%-*s { .uop = %-*s .block_size = %2u, .type = %-*s .mask = 0x%x",
-               FUNC_NAME_WIDTH, func_name, UOP_NAME_WIDTH, uop_name,
+    /**
+     * Kernels with a separate variant for in-order cores are listed with
+     * the names of both variants (see aarch64/ops.c).
+     */
+    char name[sizeof(func_name) + 8], name_inorder[sizeof(func_name) + 16];
+    snprintf(name, sizeof(name), "%s_neon,", func_name);
+    if (has_inorder_variant(params)) {
+        snprintf(name_inorder, sizeof(name_inorder), "%s_inorder_neon,", func_name);
+        av_bprintf(bp, "ENTRY_PER_CORE(%-*s %-*s",
+                   FUNC_NAME_WIDTH, name, FUNC_NAME_WIDTH + 8, name_inorder);
+    } else {
+        av_bprintf(bp, "ENTRY(%-*s", FUNC_NAME_WIDTH, name);
+    }
+    av_bprintf(bp, " { .uop = %-*s .block_size = %2u, .type = %-*s .mask = 0x%x",
+               UOP_NAME_WIDTH, uop_name,
                params->block_size, TYPE_NAME_WIDTH, type_name, params->mask);
     switch (params->uop) {
     case SWS_UOP_PERMUTE:

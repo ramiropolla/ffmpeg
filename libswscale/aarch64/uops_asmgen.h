@@ -49,6 +49,9 @@ typedef struct SwsAArch64Context {
      */
     int prfm_dist;
 
+    /* The function being generated is the variant for in-order cores. */
+    bool inorder;
+
     /* SwsOpFunc arguments. */
     RasmOp exec;
     RasmOp impl;
