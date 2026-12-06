@@ -33,6 +33,7 @@
  * the dispatcher calls it once per slice for whole rows.
  */
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "libavutil/avassert.h"
@@ -151,12 +152,12 @@ static int compile_shuffle_ldst(SwsContext *ctx, const SwsUOp *uop,
  * more details.
  */
 static int compile_shuffle_tbl(SwsContext *ctx, const SwsUOp *uop,
-                               int num_out, SwsCompiledOp *out)
+                               int num_out, int planes, SwsCompiledOp *out)
 {
     const SwsShuffleUOp *par = &uop->par.shuffle;
 
     SwsAArch64TwiddleParams params;
-    twiddle_params_tbl(uop, num_out, &params);
+    twiddle_params_tbl(uop, num_out, planes, &params);
     const SwsAArch64TwiddleFuncs *funcs = twiddle_lookup(&params);
     if (!funcs)
         return AVERROR(ENOTSUP);
@@ -251,16 +252,16 @@ static int compile_shuffle_tbl(SwsContext *ctx, const SwsUOp *uop,
  * kinds of cores (see cores.h), the kernel is chosen on each call.
  */
 static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop, int num_out,
-                           SwsCompiledOp *out)
+                           int planes, SwsCompiledOp *out)
 {
     const SwsAArch64CoreMode mode = ff_sws_aarch64_compile_mode();
-    if (mode == SWS_AARCH64_CORES_OOO)
-        return compile_shuffle_tbl(ctx, uop, num_out, out);
+    if (mode == SWS_AARCH64_CORES_OOO || planes > 1)
+        return compile_shuffle_tbl(ctx, uop, num_out, planes, out);
 
     SwsCompiledOp ldst;
     int ret = compile_shuffle_ldst(ctx, uop, num_out, &ldst);
     if (ret == AVERROR(ENOTSUP))
-        return compile_shuffle_tbl(ctx, uop, num_out, out);
+        return compile_shuffle_tbl(ctx, uop, num_out, 0, out);
     if (ret < 0)
         return ret;
     if (mode == SWS_AARCH64_CORES_INORDER) {
@@ -269,7 +270,7 @@ static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop, int num_out,
     }
 
     SwsCompiledOp tbl;
-    ret = compile_shuffle_tbl(ctx, uop, num_out, &tbl);
+    ret = compile_shuffle_tbl(ctx, uop, num_out, 0, &tbl);
     if (ret < 0) {
         ff_sws_compiled_op_unref(&ldst);
         return ret;
@@ -299,7 +300,7 @@ static int compile_row(const PlanePlan *plan, SwsCompiledOp *out)
     if (!priv)
         return AVERROR(ENOMEM);
     if (plan->kind == PLANE_SHIFT) {
-        row_header(priv, 32, plan->in_size, plan->out_size);
+        row_header(priv, 32 * (plan->num_planes > 1 ? TW_UNROLL : 1), plan->in_size, plan->out_size);
         const int32_t amounts[2] = { -plan->rshift, plan->lshift }; /* for ushl */
         memcpy(priv + ROW_HEADER_SIZE, amounts, sizeof(amounts));
     } else {
@@ -320,6 +321,8 @@ typedef struct PlaneOp {
     int out[4];             /* indices in SwsOpExec.out */
     int num_out;
     int in_size, out_size;  /* bytes per pixel */
+    int num_planes;         /* independent planes ins[i] -> out[i], or 0 */
+    int ins[4];
     int memset_size;        /* PLANE_MEMSET: 1 (libc memset()), 2 or 4 */
     uint32_t value;         /* PLANE_MEMSET: value of each memset_size element */
     SwsCompiledOp comp;     /* twiddle kernel, if any */
@@ -370,9 +373,67 @@ static void merge_plane_rows(const PlaneOp *op, uint8_t *out[4], const uint8_t *
     *lines = 1;
 }
 
+/**
+ * Run a kernel on num_planes independent planes (ins[i] -> out[i]). The
+ * rows are merged into one run of pixels if all planes have the same
+ * strides and allow it.
+ */
+static void run_multi_op(const PlaneOp *op, const SwsOpExec *exec,
+                         size_t pixels, int lines)
+{
+    const int n = op->num_planes;
+    const uint8_t *in[4];
+    uint8_t *out[4];
+    ptrdiff_t in_stride[4], out_stride[4];
+    bool same = true;
+    for (int i = 0; i < n; i++) {
+        av_assert1(!exec->out_sub_x[op->out[i]] && !exec->out_sub_y[op->out[i]]);
+        in[i]         = exec->in[op->ins[i]];
+        in_stride[i]  = exec->in_stride[op->ins[i]];
+        out[i]        = exec->out[op->out[i]];
+        out_stride[i] = exec->out_stride[op->out[i]];
+        same &= in_stride[i] == in_stride[0] && out_stride[i] == out_stride[0];
+    }
+
+    if (same) {
+        /* Merge the rows of plane 0 and apply the same changes to the others */
+        PlaneOp op0 = *op;
+        op0.num_out = 1;
+        uint8_t *o0[4] = { out[0] };
+        const uint8_t *i0 = in[0];
+        size_t px = pixels;
+        int ln = lines;
+        merge_plane_rows(&op0, o0, &i0, out_stride, in_stride[0], &px, &ln);
+        if (ln != lines) {
+            /* same strides: plane 0's pointer changes apply to all planes */
+            const ptrdiff_t din = i0 - in[0], dout = o0[0] - out[0];
+            for (int i = 0; i < n; i++) {
+                in[i]  += din;
+                out[i] += dout;
+            }
+            pixels = px;
+            lines  = ln;
+        }
+    }
+
+    DECLARE_ALIGNED_32(SwsOpExec, row) = { 0 };
+    for (int i = 0; i < n; i++) {
+        row.in[i]       = in[i];
+        row.in_bump[i]  = in_stride[i] - (ptrdiff_t) pixels * op->in_size;
+        row.out[i]      = out[i];
+        row.out_bump[i] = out_stride[i] - (ptrdiff_t) pixels * op->out_size;
+    }
+    op->comp.func(&row, op->comp.priv, 0, 0, pixels, lines);
+}
+
 static void run_plane_op(const PlaneOp *op, const SwsOpExec *exec,
                          size_t pixels, int lines)
 {
+    if (op->num_planes) {
+        run_multi_op(op, exec, pixels, lines);
+        return;
+    }
+
     uint8_t *out[4];
     ptrdiff_t out_stride[4];
     for (int i = 0; i < op->num_out; i++) {
@@ -469,8 +530,10 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
             .num_out  = plan->num_out,
             .in_size  = plan->in_size,
             .out_size = plan->out_size,
+            .num_planes = plan->num_planes,
         };
         memcpy(op->out, plan->out, sizeof(op->out));
+        memcpy(op->ins, plan->ins, sizeof(op->ins));
 
         switch (plan->kind) {
         case PLANE_MEMSET:
@@ -479,7 +542,8 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
             op->memset_size = memset_size(&op->value, plan->out_size);
             break;
         case PLANE_SHUFFLE:
-            ret = compile_shuffle(ctx, &plan->shuffle, plan->num_out, &op->comp);
+            ret = compile_shuffle(ctx, &plan->shuffle, plan->num_out,
+                                  plan->num_planes, &op->comp);
             break;
         default:
             ret = compile_row(plan, &op->comp);
@@ -494,8 +558,9 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
         }
 
         static const char *const names[] = { "copy", "memset", "shuffle", "shift" };
-        av_log(ctx, AV_LOG_VERBOSE, "twiddle: in %d -> %d output(s): %s\n",
-               op->in, op->num_out, names[op->kind]);
+        av_log(ctx, AV_LOG_VERBOSE, "twiddle: in %d -> %d output(s): %s%s\n",
+               op->in, op->num_out, names[op->kind],
+               op->num_planes ? " (multi-plane)" : "");
     }
 
     *out = (SwsCompiledOp) {

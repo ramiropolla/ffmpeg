@@ -30,6 +30,7 @@
 #include <stdint.h>
 
 #include "libswscale/uops.h"
+#include "twiddle_unroll.h"
 
 /**
  * All twiddle kernels process whole rows. They are compiled with a block
@@ -92,6 +93,7 @@ typedef struct SwsAArch64TwiddleParams {
     uint8_t read_size;      /* TBL: input bytes per group */
     uint8_t write_size;     /* TBL: output bytes per group */
     uint8_t lane_bytes;     /* TBL: bytes per iteration in lane mode, or 0 */
+    uint8_t planes;         /* SHIFT: independent planes in[i] -> out[i], or 0 */
     SwsAArch64ShuffleLdSt ldst; /* LDST */
 } SwsAArch64TwiddleParams;
 

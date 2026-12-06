@@ -264,10 +264,11 @@ static int collect_twiddle(SwsContext *ctx, const SwsOpList *ops, struct EnumPri
         const PlanePlan *plan = &plans[i];
         SwsAArch64TwiddleParams params;
         if (plan->kind == PLANE_SHUFFLE) {
-            twiddle_params_tbl(&plan->shuffle, plan->num_out, &params);
+            twiddle_params_tbl(&plan->shuffle, plan->num_out, plan->num_planes, &params);
             ret = aarch64_collect_twiddle(&params, s);
-            /* Structured variant (used on in-order cores) */
-            if (ret >= 0 && twiddle_params_ldst(&plan->shuffle, plan->num_out, &params))
+            /* Structured variant (used on in-order cores, single planes only) */
+            if (ret >= 0 && !plan->num_planes &&
+                twiddle_params_ldst(&plan->shuffle, plan->num_out, &params))
                 ret = aarch64_collect_twiddle(&params, s);
         } else if (twiddle_params_row(plan, &params)) {
             ret = aarch64_collect_twiddle(&params, s);
@@ -593,6 +594,8 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     }
     if (p->num_out > 1)
         av_strlcatf(func_name, sizeof(func_name), "_x%u", p->num_out);
+    if (p->planes)
+        av_strlcatf(func_name, sizeof(func_name), "_p%u", p->planes);
 
     char name[sizeof(func_name) + 8];
     snprintf(name, sizeof(name), "%s_neon,", func_name);
@@ -601,10 +604,14 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     switch (p->kind) {
     case SWS_TWIDDLE_SHIFT:
         av_bprintf(bp, ", .flags = 0x%x", p->flags);
+        if (p->planes)
+            av_bprintf(bp, ", .planes = %u", p->planes);
         break;
     case SWS_TWIDDLE_TBL:
         av_bprintf(bp, ", .clear = %u, .read_size = %u, .write_size = %u, .lane_bytes = %u",
                    p->clear, p->read_size, p->write_size, p->lane_bytes);
+        if (p->planes)
+            av_bprintf(bp, ", .planes = %u", p->planes);
         break;
     case SWS_TWIDDLE_LDST:
         av_bprintf(bp, ", .type = %s, .ldst = { .num_in = %u, .num_out = %u, .src = {%d, %d, %d, %d} }",

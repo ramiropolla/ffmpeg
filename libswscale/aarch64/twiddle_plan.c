@@ -51,6 +51,13 @@ typedef struct PlanePlan {
     int in_size, out_size;  /* bytes per pixel */
     SwsPixelType type;      /* output pixel type */
 
+    /**
+     * Number of independent planes with the same operation, processed
+     * together (ins[i] -> out[i], num_out 1), or 0 for a single plane.
+     */
+    int num_planes;
+    int ins[4];             /* indices in SwsOpExec.in, if num_planes */
+
     /* PLANE_MEMSET: value of each element, in the low out_size bytes */
     uint32_t value;
 
@@ -221,6 +228,64 @@ static bool plan_same(const PlanePlan *a, const PlanePlan *b)
 }
 
 /**
+ * Whether a and b apply the same operation to different input planes,
+ * with one output each, so that they can be processed together.
+ */
+static bool plan_same_op(const PlanePlan *a, const PlanePlan *b)
+{
+    if (a->kind != b->kind || a->num_out != 1 || b->num_out != 1 ||
+        a->in < 0 || b->in < 0 || a->in == b->in || a->type != b->type ||
+        a->in_size != b->in_size || a->out_size != b->out_size)
+        return false;
+    switch (a->kind) {
+    case PLANE_SHUFFLE:
+        return !ff_sws_uop_cmp(&a->shuffle, &b->shuffle) &&
+               !memcmp(&a->shuffle.data.shuffle, &b->shuffle.data.shuffle,
+                       sizeof(a->shuffle.data.shuffle));
+    case PLANE_SHIFT:
+        return a->u8_in == b->u8_in && a->swap_in == b->swap_in &&
+               a->swap_out == b->swap_out &&
+               a->rshift == b->rshift && a->lshift == b->lshift;
+    default:
+        return false;
+    }
+}
+
+/**
+ * Merge plans that apply the same operation to different planes into one
+ * plan with num_planes planes, so that all planes are written in one loop.
+ * Writing all planes in one stream of stores keeps the write streaming
+ * mode of Cortex-A78 from allocating the first part of each plane in L2.
+ */
+static void plan_merge_planes(PlanePlan plans[4], int *num_plans)
+{
+    /* bench only: SWS_TW_PLANES=<n> limits the planes per plan (1 disables) */
+    int max_planes = 4;
+    const char *e = getenv("SWS_TW_PLANES");
+    if (e)
+        max_planes = atoi(e);
+
+    for (int i = 0; i < *num_plans; i++) {
+        PlanePlan *a = &plans[i];
+        for (int j = i + 1; j < *num_plans; j++) {
+            const int n = a->num_planes ? a->num_planes : 1;
+            if (n >= max_planes || !plan_same_op(a, &plans[j]))
+                continue;
+            if (!a->num_planes) {
+                a->num_planes = 1;
+                a->ins[0] = a->in;
+            }
+            a->ins[n] = plans[j].in;
+            a->out[n] = plans[j].out[0];
+            a->num_planes++;
+            memmove(&plans[j], &plans[j + 1], (*num_plans - j - 1) * sizeof(*plans));
+            (*num_plans)--;
+            j--;
+        }
+    }
+}
+
+/**
  * Plan the operations of `ops`, one output plane at a time. On success,
  * `plans[0..*num_plans-1]` describe the operations, each on one input and
  * one or more outputs. Returns AVERROR(ENOTSUP) if the twiddle backend
@@ -311,6 +376,7 @@ static int plan_planes(SwsContext *ctx, const SwsOpList *ops, SwsUOpFlags flags,
         }
         plans[n].out[plans[n].num_out++] = out;
     }
+    plan_merge_planes(plans, num_plans);
 
 fail:
     ff_sws_op_list_free(&rest);

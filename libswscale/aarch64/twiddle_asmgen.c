@@ -27,8 +27,9 @@
 /* Whole-row frame of all twiddle kernels (see SwsAArch64RowHeader) */
 
 /**
- * Generate the frame of a whole-row kernel with one input and `nout`
- * outputs. The caller inserts the code that processes one block (and
+ * Generate the frame of a whole-row kernel with `nin` inputs and `nout`
+ * outputs: either one input and nout outputs written with the same data,
+ * or nin == nout independent planes (in[i] -> out[i]). The caller inserts the code that processes one block (and
  * increments the data pointers by one block) at s->loop and at
  * s->loop_small, and the setup code at s->setup.
  *
@@ -39,11 +40,14 @@
  * row narrower than one block is copied into a buffer on the stack, one
  * byte at a time, processed there, and copied back.
  */
-static void asmgen_row_process(SwsAArch64Context *s, int nout,
+static void asmgen_row_process(SwsAArch64Context *s, int nin, int nout,
                                int in_bytes, int out_bytes)
 {
     RasmContext *r = s->rctx;
+    const SwsCompMask imask = SWS_COMP_ELEMS(nin);
     const SwsCompMask omask = SWS_COMP_ELEMS(nout);
+    const bool paired = nin > 1;
+    av_assert0(!paired || nin == nout);
 
     RasmOp width    = a64op_gpx(6);
     RasmOp left     = a64op_gpx(7);
@@ -55,20 +59,26 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     RasmOp wbyte    = a64op_gpw(13);
     RasmOp sp       = a64op_sp();
 
-    /* Stack buffer for rows narrower than one block */
+    /**
+     * Stack buffers for rows narrower than one block: one per input, and
+     * one per output for independent planes (one shared by all outputs
+     * otherwise), followed by the saved data pointers.
+     */
+    const int in_sz   = FFALIGN(in_bytes, 16);
+    const int out_sz  = FFALIGN(out_bytes, 16);
     const int in_buf  = 0;
-    const int out_buf = FFALIGN(in_bytes, 16);
-    const int saved   = out_buf + FFALIGN(out_bytes, 16);
-    const int frame   = saved + FFALIGN(8 * (nout + 1), 16);
+    const int out_buf = nin * in_sz;
+    const int saved   = out_buf + (paired ? nout : 1) * out_sz;
+    const int frame   = saved + FFALIGN(8 * (nout + nin), 16);
 
     RasmOp saved_regs[MAX_SAVED_REGS];
-    unsigned nsaved = clobbered_regs(s, SWS_COMP_ELEMS(1), omask, saved_regs);
+    unsigned nsaved = clobbered_regs(s, imask, omask, saved_regs);
     if (nsaved)
         asmgen_prologue(s, saved_regs, nsaved);
 
-    load_regs_mask(s, SWS_COMP_ELEMS(1), sizeof(uint8_t *), "in", s->in, "exec->in", s->exec, offsetof_exec_in);
+    load_regs_mask(s, imask, sizeof(uint8_t *), "in", s->in, "exec->in", s->exec, offsetof_exec_in);
     load_regs_mask(s, omask, sizeof(uint8_t *), "out", s->out, "exec->out", s->exec, offsetof_exec_out);
-    load_regs_mask(s, SWS_COMP_ELEMS(1), sizeof(uint8_t *), "in_bump", s->in_bump, "exec->in_bump", s->exec, offsetof_exec_in_bump);
+    load_regs_mask(s, imask, sizeof(uint8_t *), "in_bump", s->in_bump, "exec->in_bump", s->exec, offsetof_exec_in_bump);
     load_regs_mask(s, omask, sizeof(uint8_t *), "out_bump", s->out_bump, "exec->out_bump", s->exec, offsetof_exec_out_bump);
 
     i_sub(r, a64op_w(width), a64op_w(s->bx_end), a64op_w(s->bx_start));
@@ -98,14 +108,14 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     i_beq (r, row_end);                                 CMT("if (!left) goto row_end;");
     i_sub (r, tmp0, block, left);                       CMT("back = block - left;");
     i_mul (r, tmp1, tmp0, in_size);
-    i_sub (r, s->in[0], s->in[0], tmp1);                CMT("in[0] -= back * in_size;");
+    LOOP(imask, i) { i_sub(r, s->in[i], s->in[i], tmp1); CMTF("in[%d] -= back * in_size;", i); }
     i_mul (r, tmp1, tmp0, out_size);
     LOOP(omask, i) { i_sub(r, s->out[i], s->out[i], tmp1); CMTF("out[%d] -= back * out_size;", i); }
     i_mov (r, left, IMM(0));                            CMT("left = 0; /* one more block */");
     i_b   (r, rasm_op_label(next));                     CMT("goto next;");
 
     rasm_add_label(r, row_end);                         CMT("row_end:");
-    i_add(r, s->in[0], s->in[0], s->in_bump[0]);        CMT("in[0] += in_bump[0];");
+    LOOP(imask, i) { i_add(r, s->in[i], s->in[i], s->in_bump[i]); CMTF("in[%d] += in_bump[%d];", i, i); }
     LOOP(omask, i) { i_add(r, s->out[i], s->out[i], s->out_bump[i]); CMTF("out[%d] += out_bump[%d];", i, i); }
     i_add(r, s->y, s->y, IMM(1));                       CMT("y += 1;");
     i_cmp(r, s->y, s->y_end);                           CMT("if (y != y_end)");
@@ -117,24 +127,27 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     /* Row narrower than one block */
     rasm_add_label(r, small);                           CMT("small:");
     i_sub(r, sp, sp, IMM(frame));
-    i_mul(r, tmp0, width, in_size);                     CMT("bytes = width * in_size;");
-    i_add(r, tmp1, sp, IMM(in_buf));
-    rasm_add_label(r, copy_in);                         CMT("copy_in:");
-    i_ldrb(r, wbyte, a64op_post(s->in[0], 1));
-    i_strb(r, wbyte, a64op_post(tmp1, 1));
-    i_subs(r, tmp0, tmp0, IMM(1));
-    i_bne (r, copy_in);
-    i_str(r, s->in[0], a64op_off(sp, saved));           CMT("save end of input row");
-    LOOP(omask, i) { i_str(r, s->out[i], a64op_off(sp, saved + 8 * (i + 1))); CMTF("save out[%d]", i); }
-    i_add(r, s->in[0], sp, IMM(in_buf));
-    LOOP(omask, i) { i_add(r, s->out[i], sp, IMM(out_buf)); }
+    LOOP(imask, j) {
+        const int copy_in_j = j ? rasm_new_label(r, NULL) : copy_in;
+        i_mul(r, tmp0, width, in_size);                 CMT("bytes = width * in_size;");
+        i_add(r, tmp1, sp, IMM(in_buf + j * in_sz));
+        rasm_add_label(r, copy_in_j);                   CMTF("copy_in[%d]:", j);
+        i_ldrb(r, wbyte, a64op_post(s->in[j], 1));
+        i_strb(r, wbyte, a64op_post(tmp1, 1));
+        i_subs(r, tmp0, tmp0, IMM(1));
+        i_bne (r, copy_in_j);
+    }
+    LOOP(imask, j) { i_str(r, s->in[j], a64op_off(sp, saved + 8 * j)); CMTF("save end of input row %d", j); }
+    LOOP(omask, i) { i_str(r, s->out[i], a64op_off(sp, saved + 8 * (nin + i))); CMTF("save out[%d]", i); }
+    LOOP(imask, j) { i_add(r, s->in[j], sp, IMM(in_buf + j * in_sz)); }
+    LOOP(omask, i) { i_add(r, s->out[i], sp, IMM(out_buf + (paired ? i * out_sz : 0))); }
     s->loop_small = rasm_get_current_node(r);
-    i_ldr(r, s->in[0], a64op_off(sp, saved));           CMT("restore in[0]");
+    LOOP(imask, j) { i_ldr(r, s->in[j], a64op_off(sp, saved + 8 * j)); CMTF("restore in[%d]", j); }
     LOOP(omask, i) {
         const int copy_out = rasm_new_label(r, NULL);
-        i_ldr(r, s->out[i], a64op_off(sp, saved + 8 * (i + 1))); CMTF("restore out[%d]", i);
+        i_ldr(r, s->out[i], a64op_off(sp, saved + 8 * (nin + i))); CMTF("restore out[%d]", i);
         i_mul(r, tmp0, width, out_size);                CMT("bytes = width * out_size;");
-        i_add(r, tmp1, sp, IMM(out_buf));
+        i_add(r, tmp1, sp, IMM(out_buf + (paired ? i * out_sz : 0)));
         rasm_add_label(r, copy_out);
         i_ldrb(r, wbyte, a64op_post(tmp1, 1));
         i_strb(r, wbyte, a64op_post(s->out[i], 1));
@@ -252,7 +265,8 @@ static void shuffle_store(SwsAArch64Context *s, bool inorder, RasmOp ptr,
 static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry)
 {
     const SwsAArch64TwiddleParams *p = &entry->params;
-    const int nout = p->num_out;
+    const int planes = FFMAX(p->planes, 1);
+    const int nout = p->planes ? planes : p->num_out;
     RasmContext *r = s->rctx;
 
     SwsAArch64ShuffleLayout l;
@@ -315,10 +329,10 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
     const int num_load = l.num_idx + clear;
 
     rasm_func_begin(r, entry->name, true, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    asmgen_process_frame(s, SWS_COMP_ELEMS(planes), SWS_COMP_ELEMS(nout));
 
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, l.in_bytes, l.out_bytes);
+    asmgen_row_process(s, planes, nout, l.in_bytes, l.out_bytes);
 
     /* Load tbl indices and the clear values from priv. */
     rasm_set_current_node(r, s->setup);
@@ -338,86 +352,95 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
         rasm_set_current_node(r, block_nodes[b]);
 
         /**
-         * Prefetch the input, if enabled (s->prfm_dist). When the output
-         * streams to DRAM, the loop can be fast enough to issue its input
-         * loads ahead of the hardware prefetcher, so that they miss all the
-         * way to DRAM. Whether a software prefetch helps depends on the core
-         * and on the memory system, so it is only enabled for a known board
-         * and core (see uops_static). Kernels that read less than a cache
-         * line per iteration are never prefetched: they would prefetch each
-         * line more than once.
+         * Independent planes (planes > 1) are processed one block of each
+         * in turn, with the same tbl indices, so that the stores to all
+         * planes form one stream.
          */
-        if (!b && s->prfm_dist && l.in_bytes >= 64) {
-            for (int i = 0; i < l.in_bytes; i += 64) {
-                i_prfm(r, a64prf_pldl1strm(), a64op_off(s->in[0], s->prfm_dist + i));
-                CMTF("prefetch input + %d", s->prfm_dist + i);
-            }
-        }
-        shuffle_load(s, false, s->in[0], vin, l.num_in, l.in_bytes);
-        CMTF("read %d bytes", l.in_bytes);
+        for (int pl = 0; pl < planes; pl++) {
+            const RasmOp in_ptr = s->in[pl];
 
-        /* Compute vout[j] */
+            /**
+             * Prefetch the input, if enabled (s->prfm_dist). When the output
+             * streams to DRAM, the loop can be fast enough to issue its input
+             * loads ahead of the hardware prefetcher, so that they miss all the
+             * way to DRAM. Whether a software prefetch helps depends on the core
+             * and on the memory system, so it is only enabled for a known board
+             * and core (see uops_static). Kernels that read less than a cache
+             * line per iteration are never prefetched: they would prefetch each
+             * line more than once.
+             */
+            if (!b && s->prfm_dist && l.in_bytes >= 64) {
+                for (int i = 0; i < l.in_bytes; i += 64) {
+                    i_prfm(r, a64prf_pldl1strm(), a64op_off(in_ptr, s->prfm_dist + i));
+                    CMTF("prefetch input + %d", s->prfm_dist + i);
+                }
+            }
+            shuffle_load(s, false, in_ptr, vin, l.num_in, l.in_bytes);
+            CMTF("read %d bytes", l.in_bytes);
+
+            /* Compute vout[j] */
 #define SHUFFLE_TBL(j) do {                                                                   \
-            if (!clear) {                                                                     \
-                i_tbl(r, vout[j], veclist_n(&vin[l.lo[j]], l.tnum[j]), vidx[l.idx[j]]);       \
-                CMTF("vout[%d] = tbl(vin[%d..%d], vidx[%d]);", j, l.lo[j], l.hi[j], l.idx[j]); \
-            } else {                                                                          \
-                i_tbl(r, vout[j], veclist_n(&vslot[l.tlo[j]], l.tnum[j]), vidx[l.idx[j]]);     \
-                CMTF("vout[%d] = tbl(vslot[%d..%d], vidx[%d]);", j, l.tlo[j],                  \
-                     l.tlo[j] + l.tnum[j] - 1, l.idx[j]);                                     \
-            }                                                                                 \
-        } while (0)
+                if (!clear) {                                                                     \
+                    i_tbl(r, vout[j], veclist_n(&vin[l.lo[j]], l.tnum[j]), vidx[l.idx[j]]);       \
+                    CMTF("vout[%d] = tbl(vin[%d..%d], vidx[%d]);", j, l.lo[j], l.hi[j], l.idx[j]); \
+                } else {                                                                          \
+                    i_tbl(r, vout[j], veclist_n(&vslot[l.tlo[j]], l.tnum[j]), vidx[l.idx[j]]);     \
+                    CMTF("vout[%d] = tbl(vslot[%d..%d], vidx[%d]);", j, l.tlo[j],                  \
+                         l.tlo[j] + l.tnum[j] - 1, l.idx[j]);                                     \
+                }                                                                                 \
+            } while (0)
 
-        /**
-         * Store vout[k..k+n-1] (n <= 2) to ptr, never past the end of the
-         * output of this iteration. All tbl instructions of these vectors
-         * have been emitted, so an input vector register can be used as a
-         * temporary.
-         */
-        const int full = l.out_bytes >> 4;
+            /**
+             * Store vout[k..k+n-1] (n <= 2) to ptr, never past the end of the
+             * output of this iteration. All tbl instructions of these vectors
+             * have been emitted, so an input vector register can be used as a
+             * temporary.
+             */
+            const int full = l.out_bytes >> 4;
 #define SHUFFLE_STORE(ptr, k, n) do {                                                         \
-            const int num_full = FFMIN(n, full - (k));                                        \
-            if (num_full)                                                                     \
-                shuffle_store(s, false, ptr, &vout[k], num_full, 16 * (k));                   \
-            if (num_full < (n)) {                                                             \
-                i_add(r, ptr, ptr, IMM(16 * full));                                           \
-                shuffle_store_partial(s, ptr, vout[full], vin[0], l.out_bytes & 15);          \
-            }                                                                                 \
-        } while (0)
+                const int num_full = FFMIN(n, full - (k));                                        \
+                if (num_full)                                                                     \
+                    shuffle_store(s, false, ptr, &vout[k], num_full, 16 * (k));                   \
+                if (num_full < (n)) {                                                             \
+                    i_add(r, ptr, ptr, IMM(16 * full));                                           \
+                    shuffle_store_partial(s, ptr, vout[full], vin[0], l.out_bytes & 15);          \
+                }                                                                                 \
+            } while (0)
 
-        if (nout == 1) {
-            /**
-             * Store each pair of output vector registers right after
-             * computing it. Storing all of them at the end of the iteration
-             * can drop Cortex-A55 out of write streaming mode, depending on
-             * the output alignment.
-             */
-            for (int k = 0; k < l.num_out; k += 2) {
-                const int n = FFMIN(2, l.num_out - k);
-                for (int j = k; j < k + n; j++)
+            if (planes > 1 || nout == 1) {
+                /**
+                 * Store each pair of output vector registers right after
+                 * computing it. Storing all of them at the end of the iteration
+                 * can drop Cortex-A55 out of write streaming mode, depending on
+                 * the output alignment.
+                 */
+                for (int k = 0; k < l.num_out; k += 2) {
+                    const int n = FFMIN(2, l.num_out - k);
+                    for (int j = k; j < k + n; j++)
+                        SHUFFLE_TBL(j);
+                    SHUFFLE_STORE(s->out[pl], k, n);
+                }
+            } else {
+                /**
+                 * With several outputs, store the whole block of each output
+                 * at once: alternating 32-byte pieces between the outputs is
+                 * more than twice as slow on Cortex-A55.
+                 */
+                for (int j = 0; j < l.num_out; j++)
                     SHUFFLE_TBL(j);
-                SHUFFLE_STORE(s->out[0], k, n);
+                for (int o = 0; o < nout; o++) {
+                    for (int k = 0; k < l.num_out; k += 2)
+                        SHUFFLE_STORE(s->out[o], k, FFMIN(2, l.num_out - k));
+                }
             }
-        } else {
-            /**
-             * With several outputs, store the whole block of each output
-             * at once: alternating 32-byte pieces between the outputs is
-             * more than twice as slow on Cortex-A55.
-             */
-            for (int j = 0; j < l.num_out; j++)
-                SHUFFLE_TBL(j);
-            for (int o = 0; o < nout; o++) {
-                for (int k = 0; k < l.num_out; k += 2)
-                    SHUFFLE_STORE(s->out[o], k, FFMIN(2, l.num_out - k));
-            }
-        }
 #undef SHUFFLE_TBL
 #undef SHUFFLE_STORE
-        for (int o = 0; o < nout; o++) {
-            if (!(l.out_bytes & 15))
-                i_add(r, s->out[o], s->out[o], IMM(l.out_bytes));
+            for (int o = planes > 1 ? pl : 0; o < (planes > 1 ? pl + 1 : nout); o++) {
+                if (!(l.out_bytes & 15))
+                    i_add(r, s->out[o], s->out[o], IMM(l.out_bytes));
+            }
+            CMTF("write %d bytes", l.out_bytes);
         }
-        CMTF("write %d bytes", l.out_bytes);
     }
 }
 
@@ -477,7 +500,7 @@ static void asmgen_shuffle_ldst(SwsAArch64Context *s, const SwsAArch64TwiddleEnt
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
 
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, 16 * ni * count, 16 * no * count);
+    asmgen_row_process(s, 1, nout, 16 * ni * count, 16 * no * count);
 
     /**
      * Set the cleared output elements, which are never loaded into, once
@@ -569,7 +592,7 @@ static void asmgen_row_copy(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *
     rasm_func_begin(r, entry->name, true, false);
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, 64, 64);
+    asmgen_row_process(s, 1, nout, 64, 64);
 
     RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
     for (int b = 0; b < 2; b++) {
@@ -581,32 +604,79 @@ static void asmgen_row_copy(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *
     }
 }
 
+/* Load and shift one block of 32 pixels from ptr into v[0..3]. */
+static void row_shift_block(SwsAArch64Context *s, int flags, RasmOp ptr,
+                            const RasmOp v[4], const RasmOp vb[2],
+                            RasmOp vr, RasmOp vl)
+{
+    RasmContext *r = s->rctx;
+    if (flags & SWS_TWIDDLE_SHIFT_U8IN) {
+        i_ldp(r, v_q(vb[0]), v_q(vb[1]), a64op_post(ptr, 32));
+        CMT("read 32 bytes");
+        for (int i = 0; i < 4; i++) {
+            const RasmOp src = a64op_make_vec(a64op_vec_n(vb[i >> 1]), i & 1 ? 16 : 8, 1);
+            if (i & 1)
+                i_uxtl2(r, v[i], src);
+            else
+                i_uxtl(r, v[i], src);
+        }
+    } else {
+        i_ldp(r, v_q(v[0]), v_q(v[1]), a64op_post(ptr, 32));
+        i_ldp(r, v_q(v[2]), v_q(v[3]), a64op_post(ptr, 32));
+        CMT("read 64 bytes");
+    }
+#define V16B(i) a64op_make_vec(a64op_vec_n(v[i]), 16, 1)
+    for (int i = 0; flags & SWS_TWIDDLE_SHIFT_SWAP && i < 4; i++)
+        i_rev16(r, V16B(i), V16B(i));
+    for (int i = 0; flags & SWS_TWIDDLE_SHIFT_RIGHT && i < 4; i++)
+        i_ushl(r, v[i], v[i], vr);
+    for (int i = 0; flags & SWS_TWIDDLE_SHIFT_LEFT && i < 4; i++)
+        i_ushl(r, v[i], v[i], vl);
+    for (int i = 0; flags & SWS_TWIDDLE_SHIFT_SWAPO && i < 4; i++)
+        i_rev16(r, V16B(i), V16B(i));
+#undef V16B
+}
+
 /**
- * SWS_TWIDDLE_SHIFT: 32 pixels per block of (u8 or u16 input): optional
- * byte swap, logical right shift, left shift, optional byte swap, written
- * as u16 to num_out planes. The shift amounts are loaded from priv
+ * SWS_TWIDDLE_SHIFT: read u16 (or u8, zero-extended), optionally swap the
+ * bytes, shift right (logical), shift left, optionally swap the bytes,
+ * write u16, 32 pixels per block, either from one input to num_out
+ * outputs, or on `planes` independent planes (in[i] -> out[i]). The
+ * planes are processed one block of each in turn, so that the stores to
+ * all planes form one stream. The shift amounts are loaded from priv
  * (after the row header), the right shift amount negated, for ushl.
  */
 static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry)
 {
     const SwsAArch64TwiddleParams *p = &entry->params;
-    const int nout  = p->num_out;
+    const int planes = FFMAX(p->planes, 1);
+    const int nout  = p->planes ? planes : p->num_out;
     const int flags = p->flags;
     const bool u8in = flags & SWS_TWIDDLE_SHIFT_U8IN;
     RasmContext *r = s->rctx;
 
-    RasmOp v[4], vb[2];
-    for (int i = 0; i < 4; i++)
-        v[i] = a64op_make_vec(i, 8, 2);
-    for (int i = 0; i < 2; i++)
-        vb[i] = a64op_vec16b(4 + i);
+    /**
+     * Vector registers of each plane: v[4 * k .. 4 * k + 3] (v0-v7, then
+     * v16-v23). For a single plane, the u8 input is loaded into v4-v5; for
+     * several planes, into the upper two registers of the plane, which
+     * uxtl/uxtl2 consume before overwriting them.
+     */
+    static const int base[4] = { 0, 4, 16, 20 };
+    RasmOp v[4][4], vb[4][2];
+    for (int k = 0; k < planes; k++) {
+        for (int i = 0; i < 4; i++)
+            v[k][i] = a64op_make_vec(base[k] + i, 8, 2);
+        for (int i = 0; i < 2; i++)
+            vb[k][i] = a64op_vec16b(planes == 1 ? 4 + i : base[k] + 2 + i);
+    }
     const RasmOp vr = a64op_make_vec(30, 8, 2);
     const RasmOp vl = a64op_make_vec(31, 8, 2);
 
     rasm_func_begin(r, entry->name, true, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    asmgen_process_frame(s, SWS_COMP_ELEMS(planes), SWS_COMP_ELEMS(nout));
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, u8in ? 32 : 64, 64);
+    const int unroll = planes > 1 ? TW_UNROLL : 1;
+    asmgen_row_process(s, planes, nout, (u8in ? 32 : 64) * unroll, 64 * unroll);
 
     rasm_set_current_node(r, s->setup);
     i_ldp(r, a64op_w(s->tmp0), a64op_w(s->tmp1), a64op_off(s->impl, ROW_HEADER_SIZE));
@@ -619,30 +689,19 @@ static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry 
     RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
     for (int b = 0; b < 2; b++) {
         rasm_set_current_node(r, block_nodes[b]);
-        if (u8in) {
-            i_ldp(r, v_q(vb[0]), v_q(vb[1]), a64op_post(s->in[0], 32));
-            CMT("read 32 bytes");
-            for (int i = 0; i < 4; i++) {
-                const RasmOp src = a64op_make_vec(a64op_vec_n(vb[i >> 1]), i & 1 ? 16 : 8, 1);
-                if (i & 1)
-                    i_uxtl2(r, v[i], src);
-                else
-                    i_uxtl(r, v[i], src);
-            }
-        } else {
-            i_ldp(r, v_q(v[0]), v_q(v[1]), a64op_post(s->in[0], 32));
-            i_ldp(r, v_q(v[2]), v_q(v[3]), a64op_post(s->in[0], 32));
-            CMT("read 64 bytes");
+        if (planes == 1) {
+            row_shift_block(s, flags, s->in[0], v[0], vb[0], vr, vl);
+            row_store4(s, nout, v[0]);
+            continue;
         }
-        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_SWAP && i < 4; i++)
-            i_rev16(r, a64op_make_vec(i, 16, 1), a64op_make_vec(i, 16, 1));
-        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_RIGHT && i < 4; i++)
-            i_ushl(r, v[i], v[i], vr);
-        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_LEFT && i < 4; i++)
-            i_ushl(r, v[i], v[i], vl);
-        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_SWAPO && i < 4; i++)
-            i_rev16(r, a64op_make_vec(i, 16, 1), a64op_make_vec(i, 16, 1));
-        row_store4(s, nout, v);
+        for (int k = 0; k < planes; k++) {
+            for (int u = 0; u < unroll; u++) {
+                row_shift_block(s, flags, s->in[k], v[k], vb[k], vr, vl);
+                for (int i = 0; i < 4; i++)
+                    i_str(r, v_q(v[k][i]), a64op_post(s->out[k], 16));
+                CMTF("out[%d]: write 64 bytes", k);
+            }
+        }
     }
 }
 /*********************************************************************/

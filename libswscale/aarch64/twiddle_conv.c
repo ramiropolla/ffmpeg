@@ -182,13 +182,14 @@ static SwsPixelType shuffle_ldst(const SwsUOp *uop, SwsAArch64ShuffleLdSt *ldst)
  * nonzero. In lane mode (see shuffle_lane_bytes()), each 16-byte vector
  * register is its own group.
  */
-static void twiddle_params_tbl(const SwsUOp *uop, int num_out,
+static void twiddle_params_tbl(const SwsUOp *uop, int num_out, int planes,
                                SwsAArch64TwiddleParams *p)
 {
     const SwsShuffleUOp *par = &uop->par.shuffle;
     memset(p, 0, sizeof(*p));
     p->kind       = SWS_TWIDDLE_TBL;
     p->num_out    = num_out;
+    p->planes     = planes > 1 ? planes : 0;
     p->clear      = par->clear;
     p->read_size  = par->read_size;
     p->write_size = par->write_size;
@@ -238,6 +239,8 @@ static bool twiddle_params_row(const PlanePlan *plan, SwsAArch64TwiddleParams *p
         return true;
     case PLANE_SHIFT:
         p->kind  = SWS_TWIDDLE_SHIFT;
+        if (plan->num_planes > 1)
+            p->planes = plan->num_planes;
         p->flags = (plan->u8_in    ? SWS_TWIDDLE_SHIFT_U8IN  : 0) |
                    (plan->swap_in  ? SWS_TWIDDLE_SHIFT_SWAP  : 0) |
                    (plan->rshift   ? SWS_TWIDDLE_SHIFT_RIGHT : 0) |
