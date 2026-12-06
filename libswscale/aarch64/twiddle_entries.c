@@ -26,6 +26,8 @@ ENTRY(ff_sws_twiddle_tbl_1_6_16_neon,               { .kind = SWS_TWIDDLE_TBL, .
 ENTRY(ff_sws_twiddle_tbl_1_8_16_neon,               { .kind = SWS_TWIDDLE_TBL, .num_out = 1, .clear = 1, .read_size = 8, .write_size = 16, .lane_bytes = 0 })
 ENTRY(ff_sws_twiddle_tbl_1_12_16_neon,              { .kind = SWS_TWIDDLE_TBL, .num_out = 1, .clear = 1, .read_size = 12, .write_size = 16, .lane_bytes = 0 })
 ENTRY(ff_sws_twiddle_tbl_1_16_16_neon,              { .kind = SWS_TWIDDLE_TBL, .num_out = 1, .clear = 1, .read_size = 16, .write_size = 16, .lane_bytes = 0 })
+ENTRY(ff_sws_twiddle_tbl_0_8_16_x3_neon,            { .kind = SWS_TWIDDLE_TBL, .num_out = 3, .clear = 0, .read_size = 8, .write_size = 16, .lane_bytes = 0 })
+ENTRY(ff_sws_twiddle_tbl_0_16_16_x3_neon,           { .kind = SWS_TWIDDLE_TBL, .num_out = 3, .clear = 0, .read_size = 16, .write_size = 16, .lane_bytes = 0 })
 ENTRY(ff_sws_twiddle_ld1_st2_u8_0f_neon,            { .kind = SWS_TWIDDLE_LDST, .num_out = 1, .type = SWS_PIXEL_U8, .ldst = { .num_in = 1, .num_out = 2, .src = {0, -1, 0, 0} } })
 ENTRY(ff_sws_twiddle_ld1_st2_u8_f0_neon,            { .kind = SWS_TWIDDLE_LDST, .num_out = 1, .type = SWS_PIXEL_U8, .ldst = { .num_in = 1, .num_out = 2, .src = {-1, 0, 0, 0} } })
 ENTRY(ff_sws_twiddle_ld2_st1_u8_0_neon,             { .kind = SWS_TWIDDLE_LDST, .num_out = 1, .type = SWS_PIXEL_U8, .ldst = { .num_in = 2, .num_out = 1, .src = {0, 0, 0, 0} } })
