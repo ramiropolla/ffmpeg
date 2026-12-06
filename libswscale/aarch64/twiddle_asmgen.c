@@ -41,14 +41,38 @@ static const char *twiddle_entry_name(const SwsAArch64Context *s,
 #define TAIL_IN_BUF   0
 #define TAIL_OUT_BUF  SHUFFLE_MAX_BYTES
 #define TAIL_SAVED    (2 * SHUFFLE_MAX_BYTES)
-#define TAIL_FRAME(nout) (TAIL_SAVED + FFALIGN(8 * ((nout) + 1), 16))
+#define TAIL_LR(nout)    (TAIL_SAVED + 8 * ((nout) + 1))
+#define TAIL_FRAME(nout) (TAIL_SAVED + FFALIGN(8 * ((nout) + 2), 16))
+
+/**
+ * Registers of the whole-row kernels: only caller-saved registers, so that
+ * the kernels need no prologue. The input and output pointers and their
+ * bumps take x9-x15 and then x0 (exec, which is loaded last; see
+ * asmgen_row_process()), which is enough for up to 3 outputs. x1 (priv) is
+ * free after the setup code, and used as a scratch register by the copy
+ * functions for narrow rows.
+ */
+static void twiddle_frame(SwsAArch64Context *s, int nout)
+{
+    static const int gprs[] = { 9, 10, 11, 12, 13, 14, 15, 0 };
+    av_assert0(nout >= 1 && 2 * (nout + 1) <= FF_ARRAY_ELEMS(gprs));
+    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    int n = 0;
+    s->in[0] = a64op_gpx(gprs[n++]);
+    for (int i = 0; i < nout; i++)
+        s->out[i] = a64op_gpx(gprs[n++]);
+    s->in_bump[0] = a64op_gpx(gprs[n++]);
+    for (int i = 0; i < nout; i++)
+        s->out_bump[i] = a64op_gpx(gprs[n++]);
+}
 
 /**
  * Copy functions for the rows narrower than one block, shared by all
  * whole-row kernels with `nout` outputs, which call them with bl after
- * allocating TAIL_FRAME(nout) bytes on the stack. They use the registers
- * of asmgen_row_process(): `tail` (the pixels of the row), in_size,
- * out_size, the data pointers, tmp0, tmp1 and x13.
+ * allocating TAIL_FRAME(nout) bytes on the stack (and saving lr in it at
+ * TAIL_LR(nout)). They use the registers of asmgen_row_process(): `width`
+ * (the pixels of the row), in_size, out_size, the data pointers, tmp0,
+ * tmp1 and x1.
  *
  * copy_in copies the input of the row to the stack (without reading past
  * the end of the row), saves the data pointers, and points them to the
@@ -63,15 +87,15 @@ static int asmgen_tail_copy_in(SwsAArch64Context *s, int nout)
     char name[64];
     snprintf(name, sizeof(name), "ff_sws_twiddle_tail_in_x%d_neon", nout);
     const int func = rasm_func_begin(r, name, false, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), omask);
+    twiddle_frame(s, nout);
 
-    RasmOp tail    = a64op_gpx(15);
+    RasmOp tail    = a64op_gpx(6); /* width */
     RasmOp in_size = a64op_gpx(2);
-    RasmOp wbyte   = a64op_gpw(13);
+    RasmOp wbyte   = a64op_gpw(1);
     RasmOp sp      = a64op_sp();
     const int copy = rasm_new_label(r, NULL);
 
-    i_mul (r, s->tmp0, tail, in_size);                  CMT("bytes = tail * in_size;");
+    i_mul (r, s->tmp0, tail, in_size);                  CMT("bytes = width * in_size;");
     i_add (r, s->tmp1, sp, IMM(TAIL_IN_BUF));
     rasm_add_label(r, copy);                            CMT("copy:");
     i_ldrb(r, wbyte, a64op_post(s->in[0], 1));
@@ -93,18 +117,18 @@ static int asmgen_tail_copy_out(SwsAArch64Context *s, int nout)
     char name[64];
     snprintf(name, sizeof(name), "ff_sws_twiddle_tail_out_x%d_neon", nout);
     const int func = rasm_func_begin(r, name, false, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), omask);
+    twiddle_frame(s, nout);
 
-    RasmOp tail     = a64op_gpx(15);
+    RasmOp tail     = a64op_gpx(6); /* width */
     RasmOp out_size = a64op_gpx(4);
-    RasmOp wbyte    = a64op_gpw(13);
+    RasmOp wbyte    = a64op_gpw(1);
     RasmOp sp       = a64op_sp();
 
     i_ldr(r, s->in[0], a64op_off(sp, TAIL_SAVED));      CMT("restore in[0]");
     LOOP(omask, i) {
         const int copy = rasm_new_label(r, NULL);
         i_ldr(r, s->out[i], a64op_off(sp, TAIL_SAVED + 8 * (i + 1))); CMTF("restore out[%d]", i);
-        i_mul(r, s->tmp0, tail, out_size);              CMT("bytes = tail * out_size;");
+        i_mul(r, s->tmp0, tail, out_size);              CMT("bytes = width * out_size;");
         i_add(r, s->tmp1, sp, IMM(TAIL_OUT_BUF));
         rasm_add_label(r, copy);
         i_ldrb(r, wbyte, a64op_post(s->tmp1, 1));
@@ -112,7 +136,6 @@ static int asmgen_tail_copy_out(SwsAArch64Context *s, int nout)
         i_subs(r, s->tmp0, s->tmp0, IMM(1));
         i_bne (r, copy);
     }
-    i_mov(r, tail, IMM(0));                             CMT("tail = 0;");
     i_ret(r);
     return func;
 }
@@ -143,14 +166,12 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     RasmOp block    = a64op_gpx(8);
     RasmOp in_size  = a64op_gpx(2);  /* reused from bx_start */
     RasmOp out_size = a64op_gpx(4);  /* reused from bx_end */
-    RasmOp tail     = a64op_gpx(15); /* in_bump[1] (unused): pixels of a narrow row, or 0 */
     RasmOp sp       = a64op_sp();
 
-    /* lr, for the calls to the tail copy functions */
-    s->extra_regs[s->extra_regs_count++] = a64op_lr();
     RasmOp saved_regs[MAX_SAVED_REGS];
     unsigned nsaved = clobbered_regs(s, SWS_COMP_ELEMS(1), omask, saved_regs);
-    asmgen_prologue(s, saved_regs, nsaved);
+    if (nsaved)
+        asmgen_prologue(s, saved_regs, nsaved);
 
     load_regs_mask(s, SWS_COMP_ELEMS(1), sizeof(uint8_t *), "in", s->in, "exec->in", s->exec, offsetof_exec_in);
     load_regs_mask(s, omask, sizeof(uint8_t *), "out", s->out, "exec->out", s->exec, offsetof_exec_out);
@@ -163,7 +184,6 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     CMT("block = priv->block; in_size = priv->in_size;");
     i_ldr(r, a64op_w(out_size), a64op_off(s->impl, 8));
     CMT("out_size = priv->out_size;");
-    i_mov(r, tail, IMM(0));                             CMT("tail = 0;");
     s->setup = rasm_get_current_node(r);
 
     const int row       = rasm_new_label(r, NULL);
@@ -179,14 +199,17 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     rasm_add_label(r, next);                            CMT("next:");
     s->loop = rasm_get_current_node(r);
     i_subs(r, left, left, block);                       CMT("left -= block;");
-    i_bhs (r, next);                                    CMT("if (left >= 0) goto next;");
-    i_cmp (r, tail, IMM(0));
-    i_bne (r, small_end);                               CMT("if (tail) goto small_end;");
+    i_bge (r, next);                                    CMT("if (left >= 0) goto next; /* signed: see small */");
 
-    /* Pixels after the last whole block: one more block, ending at the end of the row. */
+    /**
+     * Pixels after the last whole block: one more block, ending at the end
+     * of the row. After the block of a narrow row (which starts with
+     * left = -1), left is negative here.
+     */
     i_add (r, left, left, block);                       CMT("left += block; /* remaining pixels */");
     i_cmp (r, left, IMM(0));
     i_beq (r, row_end);                                 CMT("if (!left) goto row_end;");
+    i_blt (r, small_end);                               CMT("if (left < 0) goto small_end;");
     i_sub (r, s->tmp0, block, left);                    CMT("back = block - left;");
     i_mul (r, s->tmp1, s->tmp0, in_size);
     i_sub (r, s->in[0], s->in[0], s->tmp1);             CMT("in[0] -= back * in_size;");
@@ -197,14 +220,15 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
 
     /* Row narrower than one block: one block on a copy on the stack. */
     rasm_add_label(r, small);                           CMT("small:");
-    i_mov (r, tail, width);                             CMT("tail = width;");
     i_sub (r, sp, sp, IMM(TAIL_FRAME(nout)));
+    i_str (r, a64op_lr(), a64op_off(sp, TAIL_LR(nout)));
     i_bl  (r, rasm_op_label(s->tail_copy_in[nout - 1]));
-    i_mov (r, left, IMM(0));                            CMT("left = 0; /* one block */");
+    i_mov (r, left, IMM(-1));                           CMT("left = -1; /* one block, then small_end */");
     i_b   (r, rasm_op_label(next));                     CMT("goto next;");
 
     rasm_add_label(r, small_end);                       CMT("small_end:");
     i_bl  (r, rasm_op_label(s->tail_copy_out[nout - 1]));
+    i_ldr (r, a64op_lr(), a64op_off(sp, TAIL_LR(nout)));
     i_add (r, sp, sp, IMM(TAIL_FRAME(nout)));
 
     rasm_add_label(r, row_end);                         CMT("row_end:");
@@ -213,7 +237,8 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     i_add(r, s->y, s->y, IMM(1));                       CMT("y += 1;");
     i_cmp(r, s->y, s->y_end);                           CMT("if (y != y_end)");
     i_bne(r, row);                                      CMT("    goto row;");
-    asmgen_epilogue(s, saved_regs, nsaved);
+    if (nsaved)
+        asmgen_epilogue(s, saved_regs, nsaved);
     i_ret(r);
 }
 
@@ -387,7 +412,7 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
     const int num_load = l.num_idx + clear;
 
     rasm_func_begin(r, twiddle_entry_name(s, entry), true, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    twiddle_frame(s, nout);
 
     s->extra_regs_count = 0;
     asmgen_row_process(s, nout, l.in_bytes, l.out_bytes);
@@ -542,7 +567,7 @@ static void asmgen_shuffle_ldst(SwsAArch64Context *s, const SwsAArch64TwiddleEnt
     }
 
     rasm_func_begin(r, entry->name, true, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    twiddle_frame(s, nout);
 
     s->extra_regs_count = 0;
     asmgen_row_process(s, nout, 16 * ni * count, 16 * no * count);
@@ -634,7 +659,7 @@ static void asmgen_row_copy(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *
         v[i] = a64op_vec16b(i);
 
     rasm_func_begin(r, entry->name, true, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    twiddle_frame(s, nout);
     s->extra_regs_count = 0;
     asmgen_row_process(s, nout, 64, 64);
 
@@ -668,7 +693,7 @@ static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry 
     const RasmOp vl = a64op_make_vec(31, 8, 2);
 
     rasm_func_begin(r, entry->name, true, false);
-    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    twiddle_frame(s, nout);
     s->extra_regs_count = 0;
     asmgen_row_process(s, nout, u8in ? 32 : 64, 64);
 
