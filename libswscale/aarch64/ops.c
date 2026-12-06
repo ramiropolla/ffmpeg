@@ -21,9 +21,8 @@
 #include "../ops_chain.h"
 
 #include "libavutil/avassert.h"
-#include "libavutil/avstring.h"
-#include "libavutil/tree.h"
 
+#include "cores.h"
 #include "uops_impl_conv.c"
 
 /**
@@ -44,24 +43,39 @@ static_assert(alignof_impl           == alignof(SwsOpImpl),            "SwsOpImp
 /*********************************************************************/
 /* Forward-declare exported functions. */
 #define ENTRY(fname, ...) extern void fname(void);
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    extern void fname(void);                      \
+    extern void fname_inorder(void);
 #include "uops_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
 
-static const struct {
-    void (*func)(void);
+/**
+ * Exported functions, indexed by the kind of core they are scheduled for
+ * (0 for out-of-order, 1 for in-order, see cores.h). ENTRY() functions are
+ * the same on both kinds of cores, while ENTRY_PER_CORE() entries have a
+ * separate variant for each kind.
+ */
+typedef struct SwsAArch64UOpFuncs {
+    void (*func[2])(void);
     SwsAArch64UOpImplParams params;
-} uops_entries[] = {
-#define ENTRY(fname, ...) { .func = fname, .params = __VA_ARGS__ },
+} SwsAArch64UOpFuncs;
+
+static const SwsAArch64UOpFuncs uops_entries[] = {
+#define ENTRY(fname, ...) { .func = { fname, fname }, .params = __VA_ARGS__ },
+#define ENTRY_PER_CORE(fname, fname_inorder, ...) \
+    { .func = { fname, fname_inorder }, .params = __VA_ARGS__ },
 #include "uops_entries.c"
 #undef ENTRY
+#undef ENTRY_PER_CORE
 };
 
-/* Look up the exported function pointer for the given parameters. */
-static SwsFuncPtr aarch64_lookup(const SwsAArch64UOpImplParams *p)
+/* Look up the exported functions for the given parameters. */
+static const SwsAArch64UOpFuncs *aarch64_lookup(const SwsAArch64UOpImplParams *p)
 {
     for (int i = 0; i < FF_ARRAY_ELEMS(uops_entries); i++)
         if (!memcmp(p, &uops_entries[i].params, sizeof(SwsAArch64UOpImplParams)))
-            return uops_entries[i].func;
+            return &uops_entries[i];
     return NULL;
 }
 
@@ -189,14 +203,18 @@ static int aarch64_setup(const SwsUOp *uop, const SwsAArch64UOpImplParams *p,
 }
 
 /*********************************************************************/
-static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
-                                SwsCompiledOp *out)
+/**
+ * Compile the chain of kernels for in-order or out-of-order cores,
+ * depending on `inorder`. If `has_variant` is not NULL, it is set to
+ * whether any of the kernels has a separate in-order variant.
+ */
+static int compile_chain(SwsContext *ctx, const SwsUOpList *uops, bool inorder,
+                         SwsCompiledOp *out, bool *has_variant)
 {
     int ret;
 
-    const int cpu_flags = av_get_cpu_flags();
-    if (!(cpu_flags & AV_CPU_FLAG_NEON))
-        return AVERROR(ENOTSUP);
+    if (has_variant)
+        *has_variant = false;
 
     /* Use at most two full vregs during the widest precision section */
     int block_size = (uops->pixel_size_max == 4) ? 8 : 16;
@@ -216,11 +234,14 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
     for (int i = 0; i < uops->num_ops; i++) {
         SwsAArch64UOpImplParams params = { 0 };
         convert_to_aarch64_impl(&uops->ops[i], block_size, &params);
-        SwsFuncPtr func = aarch64_lookup(&params);
-        if (!func) {
+        const SwsAArch64UOpFuncs *funcs = aarch64_lookup(&params);
+        if (!funcs) {
             ret = AVERROR(ENOTSUP);
             goto error;
         }
+        if (has_variant && funcs->func[0] != funcs->func[1])
+            *has_variant = true;
+        SwsFuncPtr func = funcs->func[inorder];
         SwsImplResult res = { 0 };
         ret = aarch64_setup(&uops->ops[i], &params, &res);
         if (ret < 0)
@@ -256,6 +277,58 @@ error:
     return ret;
 }
 
+/* Compile the chain for both kinds of cores and choose on each call. */
+static int compile_chain_per_core(SwsContext *ctx, const SwsUOpList *uops,
+                                  SwsCompiledOp *out)
+{
+    SwsCompiledOp ooo;
+    bool has_variant;
+    int ret = compile_chain(ctx, uops, false, &ooo, &has_variant);
+    if (ret < 0 || !has_variant) {
+        /* All kernels are the same on both kinds of cores. */
+        *out = ooo;
+        return ret;
+    }
+
+    SwsCompiledOp inorder;
+    ret = compile_chain(ctx, uops, true, &inorder, NULL);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&ooo);
+        return ret;
+    }
+
+    ret = ff_sws_aarch64_compile_dyn(&ooo, &inorder, out);
+    if (ret < 0) {
+        ff_sws_compiled_op_unref(&inorder);
+        ff_sws_compiled_op_unref(&ooo);
+        return ret;
+    }
+    av_log(ctx, AV_LOG_VERBOSE, "Choosing the kernel variants per core\n");
+    return 0;
+}
+
+/*********************************************************************/
+static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
+                                SwsCompiledOp *out)
+{
+    const int cpu_flags = av_get_cpu_flags();
+    if (!(cpu_flags & AV_CPU_FLAG_NEON))
+        return AVERROR(ENOTSUP);
+
+    /**
+     * The kernels are chosen by the kinds of cores that the thread may run
+     * on (see cores.h); on systems with both kinds, on each call.
+     */
+    switch (ff_sws_aarch64_compile_mode()) {
+    case SWS_AARCH64_CORES_DYNAMIC:
+        return compile_chain_per_core(ctx, uops, out);
+    case SWS_AARCH64_CORES_INORDER:
+        return compile_chain(ctx, uops, true, out, NULL);
+    default:
+        return compile_chain(ctx, uops, false, out, NULL);
+    }
+}
+
 /*********************************************************************/
 static int compile_ops_aarch64(SwsContext *ctx, const SwsOpList *ops,
                                SwsCompiledOp *out)
@@ -271,6 +344,7 @@ static int compile_ops_aarch64(SwsContext *ctx, const SwsOpList *ops,
     SwsUOpList *uops = ff_sws_uop_list_alloc();
     if (!uops)
         return AVERROR(ENOMEM);
+
     int ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret < 0)
         goto error;

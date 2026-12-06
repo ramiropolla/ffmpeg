@@ -111,6 +111,16 @@ static inline int linear_num_vregs(const SwsAArch64UOpImplParams *params)
     return (count + nelems - 1) / nelems;
 }
 
+/**
+ * Whether the kernel for these parameters has a separate variant scheduled
+ * for in-order cores (listed with ENTRY_PER_CORE() in uops_entries.c). All
+ * other kernels have a single version that is used on every core.
+ */
+static inline bool has_inorder_variant(const SwsAArch64UOpImplParams *params)
+{
+    return false;
+}
+
 /* Multiplication instructions have by-element variants for some types. */
 static inline bool mul_by_element(SwsPixelType type)
 {
