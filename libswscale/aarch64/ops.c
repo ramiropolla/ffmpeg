@@ -260,13 +260,17 @@ error:
 static int compile_ops_aarch64(SwsContext *ctx, const SwsOpList *ops,
                                SwsCompiledOp *out)
 {
-    SwsUOpList *uops = ff_sws_uop_list_alloc();
-    if (!uops)
-        return AVERROR(ENOMEM);
-
+    /**
+     * Packed shuffles and other bit rearrangements are handled by the
+     * twiddle backend (twiddle.c), so they are not requested here.
+     */
     SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
     if (!(ctx->flags & SWS_BITEXACT))
         flags |= SWS_UOP_FLAG_FMA;
+
+    SwsUOpList *uops = ff_sws_uop_list_alloc();
+    if (!uops)
+        return AVERROR(ENOMEM);
     int ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret < 0)
         goto error;

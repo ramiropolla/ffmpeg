@@ -102,6 +102,99 @@ static SwsCompiledOp row_kernel(SwsOpFunc func, void *priv)
 }
 
 /*********************************************************************/
+/* Packed shuffles */
+
+/* Pixel sizes of a packed shuffle, in bytes */
+static void shuffle_pixel_sizes(const SwsUOp *uop, int *in_size, int *out_size)
+{
+    const SwsShuffleUOp *par = &uop->par.shuffle;
+    const int pixels = uop->data.shuffle.pixels;
+    av_assert0(par->read_size % pixels == 0 && par->write_size % pixels == 0);
+    *in_size  = par->read_size  / pixels;
+    *out_size = par->write_size / pixels;
+}
+
+/**
+ * Packed shuffle with tbl. The tbl indices (and the clear values) are kept
+ * in vector registers for the whole call. See shuffle_layout() in
+ * twiddle_impl.h for more details.
+ */
+static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop,
+                           int num_out, SwsCompiledOp *out)
+{
+    const SwsShuffleUOp *par = &uop->par.shuffle;
+
+    SwsAArch64TwiddleParams params;
+    twiddle_params_tbl(uop, num_out, &params);
+    const SwsAArch64TwiddleFuncs *funcs = twiddle_lookup(&params);
+    if (!funcs)
+        return AVERROR(ENOTSUP);
+
+    SwsAArch64ShuffleLayout l;
+    if (shuffle_layout(params.read_size, params.write_size, params.clear, &l) < 0)
+        return AVERROR(ENOTSUP);
+
+    /**
+     * Input byte index for each output byte (or -1 to clear), and the
+     * clear value of each output byte. The pattern, including the clear
+     * values, repeats every `stride` output bytes.
+     */
+    int8_t shuffle[SHUFFLE_MAX_BYTES];
+    uint8_t clear_vals[SHUFFLE_MAX_BYTES];
+    const int max_size = FFMAX(par->read_size, par->write_size);
+    const int stride = par->write_size;
+    const int groups = ff_sws_shuffle_mask(uop, shuffle, clear_vals,
+                                           l.groups * max_size);
+    if (groups < 0)
+        return groups;
+    av_assert0(groups == l.groups);
+    const int pixels = l.groups * uop->data.shuffle.pixels;
+
+    /**
+     * There is one tbl index vector per distinct set of indices (relative
+     * to the first table slot they reference), followed by a vector with
+     * the clear values of one repetition of the pattern (if needed). See
+     * shuffle_layout() for which output vector registers share them. Bytes
+     * that are to be cleared get the index of their clear value in the
+     * clear value register of the table, or an out of range index if their
+     * clear value is 0, so that tbl sets them to zero.
+     */
+    const bool clear = par->clear;
+    av_assert0(stride <= 16);
+    uint8_t *priv = av_mallocz(ROW_HEADER_SIZE + 16 * (l.num_idx + clear));
+    if (!priv)
+        return AVERROR(ENOMEM);
+    int in_size, out_size;
+    shuffle_pixel_sizes(uop, &in_size, &out_size);
+    row_header(priv, pixels, in_size, out_size);
+    uint8_t *data = priv + ROW_HEADER_SIZE;
+    if (clear) {
+        for (int j = 0; j < stride; j++)
+            data[16 * l.num_idx + j] = shuffle[j] < 0 ? clear_vals[j] : 0;
+    }
+    for (int k = 0; k < l.num_out; k++) {
+        uint8_t *idx = data + 16 * l.idx[k];
+        const int clr_idx = clear ? 16 * (shuffle_clr_slot(&l, k) - l.tlo[k]) : 0;
+        for (int j = 0; j < 16; j++) {
+            const int pos = 16 * k + j;
+            const int val = pos < l.out_bytes ? shuffle[pos] : -1;
+            av_assert0(val < 0 || (val >= 16 * l.lo[k] && val < 16 * (l.hi[k] + 1)));
+            const int slot = val >= 0 ? shuffle_slot(l.clr_tbl, val >> 4) - l.tlo[k] : 0;
+            av_assert0(slot >= 0 && slot < l.tnum[k]);
+            if (val >= 0)
+                idx[j] = 16 * slot + (val & 15);
+            else if (pos < l.out_bytes && clear_vals[pos])
+                idx[j] = clr_idx + pos % stride;
+            else
+                idx[j] = 0xff;
+        }
+    }
+
+    *out = row_kernel((SwsOpFunc) funcs->func, priv);
+    return 0;
+}
+
+/*********************************************************************/
 /* Copies to several outputs */
 
 static int compile_row(const PlanePlan *plan, SwsCompiledOp *out)
@@ -261,7 +354,7 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
         return AVERROR(ENOTSUP);
 
     /* Only bit rearrangements: no FMA or other arithmetic is involved. */
-    const SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
+    const SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB;
     PlanePlan plans[4];
     int num_plans;
     int ret = plan_planes(ctx, ops, flags, plans, &num_plans);
@@ -290,6 +383,9 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
             op->value = plan->value;
             op->memset_size = memset_size(&op->value, plan->out_size);
             break;
+        case PLANE_SHUFFLE:
+            ret = compile_shuffle(ctx, &plan->shuffle, plan->num_out, &op->comp);
+            break;
         default:
             ret = compile_row(plan, &op->comp);
             break;
@@ -302,7 +398,7 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
                 av_assert0(!op->comp.over_read[j] && !op->comp.over_write[j]);
         }
 
-        static const char *const names[] = { "copy", "memset" };
+        static const char *const names[] = { "copy", "memset", "shuffle" };
         av_log(ctx, AV_LOG_VERBOSE, "twiddle: in %d -> %d output(s): %s\n",
                op->in, op->num_out, names[op->kind]);
     }

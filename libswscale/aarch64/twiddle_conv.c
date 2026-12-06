@@ -29,7 +29,25 @@
 #include "twiddle_impl.h"
 
 /**
- * Parameters of the kernel of a plan (see twiddle_plan.c). Returns false
+ * Parameters of the tbl kernel for the packed shuffle `uop`, written to
+ * `num_out` outputs. The clear values and the tbl indices are loaded from
+ * the private data, so the code only depends on whether any clear value is
+ * nonzero.
+ */
+static void twiddle_params_tbl(const SwsUOp *uop, int num_out,
+                               SwsAArch64TwiddleParams *p)
+{
+    const SwsShuffleUOp *par = &uop->par.shuffle;
+    memset(p, 0, sizeof(*p));
+    p->kind       = SWS_TWIDDLE_TBL;
+    p->num_out    = num_out;
+    p->clear      = par->clear;
+    p->read_size  = par->read_size;
+    p->write_size = par->write_size;
+}
+
+/**
+ * Parameters of the kernel of a copy plan (see twiddle_plan.c). Returns false
  * if the plan needs no kernel (memset, and copies to a single output,
  * which use libc).
  */

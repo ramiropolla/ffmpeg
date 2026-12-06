@@ -253,7 +253,7 @@ static int aarch64_collect_twiddle(const SwsAArch64TwiddleParams *params, struct
 /* Collect the twiddle kernels used for `ops` (see aarch64/twiddle.c) */
 static int collect_twiddle(SwsContext *ctx, const SwsOpList *ops, struct EnumPriv *s)
 {
-    const SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
+    const SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_PSHUFB;
     PlanePlan plans[4];
     int num_plans;
     int ret = plan_planes(ctx, ops, flags, plans, &num_plans);
@@ -263,11 +263,14 @@ static int collect_twiddle(SwsContext *ctx, const SwsOpList *ops, struct EnumPri
     for (int i = 0; i < num_plans; i++) {
         const PlanePlan *plan = &plans[i];
         SwsAArch64TwiddleParams params;
-        if (twiddle_params_row(plan, &params)) {
+        if (plan->kind == PLANE_SHUFFLE) {
+            twiddle_params_tbl(&plan->shuffle, plan->num_out, &params);
             ret = aarch64_collect_twiddle(&params, s);
-            if (ret < 0)
-                return ret;
+        } else if (twiddle_params_row(plan, &params)) {
+            ret = aarch64_collect_twiddle(&params, s);
         }
+        if (ret < 0)
+            return ret;
     }
     return 0;
 }
@@ -541,12 +544,17 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
 {
     static const char *const kinds[] = {
         [SWS_TWIDDLE_COPY ] = "SWS_TWIDDLE_COPY",
+        [SWS_TWIDDLE_TBL  ] = "SWS_TWIDDLE_TBL",
     };
 
     char func_name[64];
     switch (p->kind) {
     case SWS_TWIDDLE_COPY:
         snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_copy");
+        break;
+    case SWS_TWIDDLE_TBL:
+        snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_tbl_%u_%u_%u",
+                 p->clear, p->read_size, p->write_size);
         break;
     }
     if (p->num_out > 1)
@@ -556,6 +564,12 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     snprintf(name, sizeof(name), "%s_neon,", func_name);
     av_bprintf(bp, "ENTRY(%-*s", FUNC_NAME_WIDTH, name);
     av_bprintf(bp, " { .kind = %s, .num_out = %u", kinds[p->kind], p->num_out);
+    switch (p->kind) {
+    case SWS_TWIDDLE_TBL:
+        av_bprintf(bp, ", .clear = %u, .read_size = %u, .write_size = %u",
+                   p->clear, p->read_size, p->write_size);
+        break;
+    }
     av_bprintf(bp, " })");
 }
 

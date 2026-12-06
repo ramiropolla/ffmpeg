@@ -725,7 +725,6 @@ static void asmgen_uop_cps(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
     case SWS_UOP_LINEAR:       asmgen_uop_linear(s, p, &s->regs);       break;
     case SWS_UOP_LINEAR_FMA:   asmgen_uop_linear(s, p, &s->regs);       break;
     case SWS_UOP_DITHER:       asmgen_uop_dither(s, p, &s->regs);       break;
-    /* TODO implement SWS_UOP_SHUFFLE */
     default:
         break;
     }

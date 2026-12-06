@@ -27,9 +27,10 @@
  * The twiddle backend handles operation lists in which every output bit is
  * a copy of an input bit or a constant (no arithmetic), and in which each
  * output plane depends on at most one input plane. The operation on each
- * plane is a copy or a memset. Output planes that are computed by the same
- * operation from the same input plane are grouped, so that the input is
- * read only once.
+ * plane is one of: copy, memset, or packed shuffle (byte rearrangements,
+ * including byte swaps and byte-aligned shifts). Output planes that are
+ * computed by the same operation from the same input plane are grouped, so
+ * that the input is read only once.
  *
  * Requires the libswscale internal headers (ops_internal.h, uops.h).
  */
@@ -37,6 +38,7 @@
 enum PlaneKind {
     PLANE_COPY,     /* copy the input plane */
     PLANE_MEMSET,   /* set all elements to a constant */
+    PLANE_SHUFFLE,  /* packed shuffle (SWS_UOP_RW_SHUFFLE) */
 };
 
 typedef struct PlanePlan {
@@ -49,6 +51,9 @@ typedef struct PlanePlan {
 
     /* PLANE_MEMSET: value of each element, in the low out_size bytes */
     uint32_t value;
+
+    /* PLANE_SHUFFLE */
+    SwsUOp shuffle;
 } PlanePlan;
 
 /* Index of frame plane `plane` among the first `n` entries of `planes` */
@@ -113,7 +118,11 @@ static int plan_plane(SwsContext *ctx, const SwsOpList *ops, SwsUOpFlags flags,
         goto end;
     }
 
-    if (plan_match_memset(uops, plan) < 0) {
+    const SwsUOp *uop = &uops->ops[0];
+    if (uops->num_ops == 1 && uop->uop == SWS_UOP_RW_SHUFFLE) {
+        plan->kind    = PLANE_SHUFFLE;
+        plan->shuffle = *uop;
+    } else if (plan_match_memset(uops, plan) < 0) {
         av_log(ctx, AV_LOG_VERBOSE, "No twiddle plan for uops:\n");
         ff_sws_uop_list_print(ctx, AV_LOG_VERBOSE, uops);
         ret = AVERROR(ENOTSUP);
