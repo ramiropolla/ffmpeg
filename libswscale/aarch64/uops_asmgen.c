@@ -987,9 +987,69 @@ static void linear_pass(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
     }
 }
 
+/**
+ * Emit term `t` (the t-th non-zero entry, counting the offset first) of
+ * row `i` for one vector bank, for the interleaved order. This is the
+ * fmla/mla subset of linear_pass().
+ */
+static void linear_term(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
+                        SwsAArch64UOpRegs *regs, bool vh_pass, int i, int t)
+{
+    RasmContext *r = s->rctx;
+    RasmOp *sx = vh_pass ? regs->sh : regs->sl;
+    RasmOp *dx = vh_pass ? regs->dh : regs->dl;
+    char cvh = vh_pass ? 'h' : 'l';
+
+    int n = 0;
+    for (int j = 0; j < 5; j++) {
+        bool is_offset = (j == 0);
+        int src_j = is_offset ? 4 : (j - 1);
+        if (p->par.lin.zero & SWS_MASK(i, src_j))
+            continue;
+        if (n++ != t)
+            continue;
+        /* Offsets have already been loaded. */
+        if (is_offset)
+            return;
+        RasmOp vsrc = sx[src_j];
+        RasmOp vcoeff = regs->linear_vcoeff[i][j];
+        if (t == 0) {
+            if (p->par.lin.one & SWS_MASK(i, src_j)) {
+                i_mov16b(r, dx[i], vsrc);               CMTF("v%c[%u]  = vsrc%c[%u];", cvh, i, cvh, src_j);
+            } else if (p->type == SWS_PIXEL_F32) {
+                i_fmul  (r, dx[i], vsrc, vcoeff);       CMTF("v%c[%u]  = vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+            } else {
+                i_mul   (r, dx[i], vsrc, vcoeff);       CMTF("v%c[%u]  = vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+            }
+        } else if (p->type != SWS_PIXEL_F32) {
+            i_mla (r, dx[i], vsrc, vcoeff);             CMTF("v%c[%u] += vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+        } else {
+            i_fmla(r, dx[i], vsrc, vcoeff);             CMTF("v%c[%u] += vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+        }
+        return;
+    }
+}
+
 static void asmgen_uop_linear(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
                               SwsAArch64UOpRegs *regs)
 {
+    if (linear_interleaved(p, s->inorder)) {
+        /**
+         * Emit the terms round-robin across rows and vector banks, so that
+         * consecutive instructions are independent. Each row still
+         * accumulates its terms in the same order, so the results are the
+         * same as with linear_pass().
+         */
+        for (int t = 0; t < 5; t++) {
+            LOOP_MASK(p, i) {
+                linear_term(s, p, regs, false, i, t);
+                if (s->use_vh)
+                    linear_term(s, p, regs, true, i, t);
+            }
+        }
+        return;
+    }
+
     /* Perform linear passes for low and high vector banks. */
     linear_pass(s, p, regs, false);
     linear_pass(s, p, regs, true);
