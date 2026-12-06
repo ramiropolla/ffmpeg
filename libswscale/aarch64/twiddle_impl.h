@@ -35,10 +35,8 @@
  * All twiddle kernels process whole rows. They are compiled with a block
  * size of 1 and without over-read or over-write, so that the dispatcher
  * calls them once per slice for whole rows. They process each row in
- * blocks, and the pixels after the last whole block with one more block
- * that overlaps the previous one (or, for rows narrower than one block,
- * through a buffer on the stack). Their private data starts with this
- * header.
+ * blocks of vectors, and the pixels after the last whole block with scalar
+ * code, one pixel at a time. Their private data starts with this header.
  */
 typedef struct SwsAArch64RowHeader {
     uint32_t block;     /* pixels per block */
@@ -48,6 +46,17 @@ typedef struct SwsAArch64RowHeader {
 } SwsAArch64RowHeader;
 
 #define ROW_HEADER_SIZE 16
+
+/**
+ * Data for the scalar tail of the tbl shuffle (see asmgen_shuffle_tail()),
+ * after the tbl index vectors and the clear values in the private data.
+ * The tail copies each input pixel to bytes 0-15 of a buffer, with the
+ * clear values of one output pixel in bytes 16-31.
+ */
+typedef struct SwsAArch64ShuffleTail {
+    uint8_t map[16];    /* buffer byte of each output byte of a pixel */
+    uint8_t clear[16];  /* clear values of one output pixel */
+} SwsAArch64ShuffleTail;
 
 typedef enum SwsAArch64TwiddleKind {
     SWS_TWIDDLE_NONE = 0,

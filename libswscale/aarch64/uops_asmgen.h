@@ -78,7 +78,7 @@ typedef struct SwsAArch64Context {
     /* Process function. */
     RasmNode *setup;
     RasmNode *loop;
-    RasmNode *loop_small;   /* twiddle kernels: block for rows narrower than one block */
+    RasmNode *tail;         /* twiddle kernels: pixels after the last whole block */
     RasmOp extra_regs[8];
     int    extra_regs_count;
 

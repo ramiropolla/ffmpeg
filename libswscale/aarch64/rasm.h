@@ -257,11 +257,13 @@ typedef enum AArch64InsnId {
     AARCH64_INSN_LDR,
     AARCH64_INSN_LDRB,
     AARCH64_INSN_LDRH,
+    AARCH64_INSN_LSL,
     AARCH64_INSN_LSR,
     AARCH64_INSN_MLA,
     AARCH64_INSN_MOV,
     AARCH64_INSN_MOVI,
     AARCH64_INSN_MUL,
+    AARCH64_INSN_NEG,
     AARCH64_INSN_ORR,
     AARCH64_INSN_PRFM,
     AARCH64_INSN_RET,
@@ -275,6 +277,7 @@ typedef enum AArch64InsnId {
     AARCH64_INSN_STP,
     AARCH64_INSN_STR,
     AARCH64_INSN_STRB,
+    AARCH64_INSN_STRH,
     AARCH64_INSN_SUB,
     AARCH64_INSN_SUBS,
     AARCH64_INSN_TBL,
@@ -626,11 +629,13 @@ static inline RasmOp a64prf_pstl1strm(void) { return a64op_prfop(AARCH64_PRF_PST
 #define i_ldr(rctx,    op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_LDR,    op0, op1, OPN, OPN)
 #define i_ldrb(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_LDRB,   op0, op1, OPN, OPN)
 #define i_ldrh(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_LDRH,   op0, op1, OPN, OPN)
+#define i_lsl(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_LSL,    op0, op1, op2, OPN)
 #define i_lsr(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_LSR,    op0, op1, op2, OPN)
 #define i_mla(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_MLA,    op0, op1, op2, OPN)
 #define i_mov(rctx,    op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_MOV,    op0, op1, OPN, OPN)
 #define i_movi(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_MOVI,   op0, op1, OPN, OPN)
 #define i_mul(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_MUL,    op0, op1, op2, OPN)
+#define i_neg(rctx,    op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_NEG,    op0, op1, OPN, OPN)
 #define i_orr(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_ORR,    op0, op1, op2, OPN)
 #define i_prfm(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_PRFM,   op0, op1, OPN, OPN)
 #define i_ret(rctx                       ) rasm_add_insn(rctx, AARCH64_INSN_RET,    OPN, OPN, OPN, OPN)
@@ -644,6 +649,7 @@ static inline RasmOp a64prf_pstl1strm(void) { return a64op_prfop(AARCH64_PRF_PST
 #define i_stp(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_STP,    op0, op1, op2, OPN)
 #define i_str(rctx,    op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_STR,    op0, op1, OPN, OPN)
 #define i_strb(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_STRB,   op0, op1, OPN, OPN)
+#define i_strh(rctx,   op0, op1          ) rasm_add_insn(rctx, AARCH64_INSN_STRH,   op0, op1, OPN, OPN)
 #define i_sub(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_SUB,    op0, op1, op2, OPN)
 #define i_subs(rctx,   op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_SUBS,   op0, op1, op2, OPN)
 #define i_tbl(rctx,    op0, op1, op2     ) rasm_add_insn(rctx, AARCH64_INSN_TBL,    op0, op1, op2, OPN)

@@ -33,40 +33,34 @@ static const char *twiddle_entry_name(const SwsAArch64Context *s,
 /*********************************************************************/
 /* Whole-row frame of all twiddle kernels (see SwsAArch64RowHeader) */
 
+/* Pixels left in the row (see asmgen_row_process()) */
+static RasmOp row_left(void)
+{
+    return a64op_gpx(7);
+}
+
 /**
  * Generate the frame of a whole-row kernel with one input and `nout`
  * outputs. The caller inserts the code that processes one block (and
- * increments the data pointers by one block) at s->loop and at
- * s->loop_small, and the setup code at s->setup.
+ * increments the data pointers by one block) at s->loop, the code that
+ * processes the `left` (1 to block - 1) pixels after the last whole block
+ * with scalar code (and increments the data pointers by as many pixels) at
+ * s->tail, and the setup code at s->setup.
  *
- * Each row of bx_end - bx_start pixels is processed in blocks of
- * `block` pixels. The pixels after the last whole block are processed by
- * stepping the pointers back and running one more block, which ends at the
- * end of the row and rewrites some output pixels with the same values. A
- * row narrower than one block is copied into a buffer on the stack, one
- * byte at a time, processed there, and copied back.
+ * The tail code may use `left`, tmp0, tmp1, x13 and x15 (in[1] and
+ * in_bump[1], which are unused since there is only one input), and the
+ * setup registers that hold priv, in_size (x2) and out_size (x4).
  */
-static void asmgen_row_process(SwsAArch64Context *s, int nout,
-                               int in_bytes, int out_bytes)
+static void asmgen_row_process(SwsAArch64Context *s, int nout)
 {
     RasmContext *r = s->rctx;
     const SwsCompMask omask = SWS_COMP_ELEMS(nout);
 
     RasmOp width    = a64op_gpx(6);
-    RasmOp left     = a64op_gpx(7);
+    RasmOp left     = row_left();
     RasmOp block    = a64op_gpx(8);
     RasmOp in_size  = a64op_gpx(2);  /* reused from bx_start */
     RasmOp out_size = a64op_gpx(4);  /* reused from bx_end */
-    RasmOp tmp0     = s->tmp0;
-    RasmOp tmp1     = s->tmp1;
-    RasmOp wbyte    = a64op_gpw(13);
-    RasmOp sp       = a64op_sp();
-
-    /* Stack buffer for rows narrower than one block */
-    const int in_buf  = 0;
-    const int out_buf = FFALIGN(in_bytes, 16);
-    const int saved   = out_buf + FFALIGN(out_bytes, 16);
-    const int frame   = saved + FFALIGN(8 * (nout + 1), 16);
 
     RasmOp saved_regs[MAX_SAVED_REGS];
     unsigned nsaved = clobbered_regs(s, SWS_COMP_ELEMS(1), omask, saved_regs);
@@ -88,28 +82,23 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
 
     const int row      = rasm_new_label(r, NULL);
     const int next     = rasm_new_label(r, NULL);
+    const int row_tail = rasm_new_label(r, NULL);
     const int row_end  = rasm_new_label(r, NULL);
-    const int small    = rasm_new_label(r, NULL);
-    const int copy_in  = rasm_new_label(r, NULL);
 
     rasm_add_label(r, row);                             CMT("row:");
     i_subs(r, left, width, block);                      CMT("left = width - block;");
-    i_blo (r, small);                                   CMT("if (width < block) goto small;");
+    i_blo (r, row_tail);                                CMT("if (width < block) goto row_tail;");
 
     rasm_add_label(r, next);                            CMT("next:");
     s->loop = rasm_get_current_node(r);
     i_subs(r, left, left, block);                       CMT("left -= block;");
     i_bhs (r, next);                                    CMT("if (left >= 0) goto next;");
+
+    rasm_add_label(r, row_tail);                        CMT("row_tail:");
     i_add (r, left, left, block);                       CMT("left += block; /* remaining pixels */");
     i_cmp (r, left, IMM(0));
     i_beq (r, row_end);                                 CMT("if (!left) goto row_end;");
-    i_sub (r, tmp0, block, left);                       CMT("back = block - left;");
-    i_mul (r, tmp1, tmp0, in_size);
-    i_sub (r, s->in[0], s->in[0], tmp1);                CMT("in[0] -= back * in_size;");
-    i_mul (r, tmp1, tmp0, out_size);
-    LOOP(omask, i) { i_sub(r, s->out[i], s->out[i], tmp1); CMTF("out[%d] -= back * out_size;", i); }
-    i_mov (r, left, IMM(0));                            CMT("left = 0; /* one more block */");
-    i_b   (r, rasm_op_label(next));                     CMT("goto next;");
+    s->tail = rasm_get_current_node(r);
 
     rasm_add_label(r, row_end);                         CMT("row_end:");
     i_add(r, s->in[0], s->in[0], s->in_bump[0]);        CMT("in[0] += in_bump[0];");
@@ -120,36 +109,42 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     if (nsaved)
         asmgen_epilogue(s, saved_regs, nsaved);
     i_ret(r);
+}
 
-    /* Row narrower than one block */
-    rasm_add_label(r, small);                           CMT("small:");
-    i_sub(r, sp, sp, IMM(frame));
-    i_mul(r, tmp0, width, in_size);                     CMT("bytes = width * in_size;");
-    i_add(r, tmp1, sp, IMM(in_buf));
-    rasm_add_label(r, copy_in);                         CMT("copy_in:");
-    i_ldrb(r, wbyte, a64op_post(s->in[0], 1));
-    i_strb(r, wbyte, a64op_post(tmp1, 1));
-    i_subs(r, tmp0, tmp0, IMM(1));
-    i_bne (r, copy_in);
-    i_str(r, s->in[0], a64op_off(sp, saved));           CMT("save end of input row");
-    LOOP(omask, i) { i_str(r, s->out[i], a64op_off(sp, saved + 8 * (i + 1))); CMTF("save out[%d]", i); }
-    i_add(r, s->in[0], sp, IMM(in_buf));
-    LOOP(omask, i) { i_add(r, s->out[i], sp, IMM(out_buf)); }
-    s->loop_small = rasm_get_current_node(r);
-    i_ldr(r, s->in[0], a64op_off(sp, saved));           CMT("restore in[0]");
-    LOOP(omask, i) {
-        const int copy_out = rasm_new_label(r, NULL);
-        i_ldr(r, s->out[i], a64op_off(sp, saved + 8 * (i + 1))); CMTF("restore out[%d]", i);
-        i_mul(r, tmp0, width, out_size);                CMT("bytes = width * out_size;");
-        i_add(r, tmp1, sp, IMM(out_buf));
-        rasm_add_label(r, copy_out);
-        i_ldrb(r, wbyte, a64op_post(tmp1, 1));
-        i_strb(r, wbyte, a64op_post(s->out[i], 1));
-        i_subs(r, tmp0, tmp0, IMM(1));
-        i_bne (r, copy_out);
-    }
-    i_add(r, sp, sp, IMM(frame));
-    i_b  (r, rasm_op_label(row_end));                   CMT("goto row_end;");
+/**
+ * Start and end the loop over the `left` pixels of the tail (after any
+ * setup code of the tail, at s->tail).
+ */
+static int tail_begin(SwsAArch64Context *s)
+{
+    RasmContext *r = s->rctx;
+    const int pixel = rasm_new_label(r, NULL);
+    rasm_add_label(r, pixel);                           CMT("pixel:");
+    return pixel;
+}
+
+static void tail_end(SwsAArch64Context *s, int pixel)
+{
+    RasmContext *r = s->rctx;
+    i_subs(r, row_left(), row_left(), IMM(1));
+    i_bne (r, pixel);                                   CMT("if (--left) goto pixel;");
+}
+
+/* Load or store one element of `size` (1 or 2) bytes */
+static void scalar_ldr(RasmContext *r, int size, RasmOp w, RasmOp addr)
+{
+    if (size == 1)
+        i_ldrb(r, w, addr);
+    else
+        i_ldrh(r, w, addr);
+}
+
+static void scalar_str(RasmContext *r, int size, RasmOp w, RasmOp addr)
+{
+    if (size == 1)
+        i_strb(r, w, addr);
+    else
+        i_strh(r, w, addr);
 }
 
 /*********************************************************************/
@@ -256,6 +251,52 @@ static void shuffle_store(SwsAArch64Context *s, bool inorder, RasmOp ptr,
     }
 }
 
+/**
+ * Tail of the tbl shuffle, one pixel at a time. The input pixel (at most
+ * 16 bytes) is copied to a buffer on the stack, followed by the clear
+ * values of one output pixel, and each output byte is then taken from that
+ * buffer with the byte map from priv (at `map_offset`, followed by the
+ * clear values, see SwsAArch64ShuffleTail).
+ */
+static void asmgen_shuffle_tail(SwsAArch64Context *s, int nout, int map_offset)
+{
+    RasmContext *r = s->rctx;
+    RasmOp in_size  = a64op_gpx(2);
+    RasmOp out_size = a64op_gpx(4);
+    RasmOp ptr      = s->tmp0;
+    RasmOp addr     = s->tmp1;
+    RasmOp count    = a64op_gpx(15);
+    RasmOp byte     = a64op_gpx(13);
+    RasmOp sp       = a64op_sp();
+
+    rasm_set_current_node(r, s->tail);
+    i_sub(r, sp, sp, IMM(32));
+    i_ldp(r, s->tmp0, s->tmp1, a64op_off(s->impl, map_offset + 16));
+    i_stp(r, s->tmp0, s->tmp1, a64op_off(sp, 16));     CMT("buf[16..31] = tail->clear;");
+    const int pixel = tail_begin(s);
+    const int copy_in  = rasm_new_label(r, NULL);
+    const int copy_out = rasm_new_label(r, NULL);
+    i_add (r, ptr, sp, IMM(0));
+    i_mov (r, count, in_size);
+    rasm_add_label(r, copy_in);                         CMT("copy_in:");
+    i_ldrb(r, a64op_w(byte), a64op_post(s->in[0], 1));
+    i_strb(r, a64op_w(byte), a64op_post(ptr, 1));      CMT("buf[i] = *in[0]++;");
+    i_subs(r, count, count, IMM(1));
+    i_bne (r, copy_in);
+    i_add (r, ptr, s->impl, IMM(map_offset));
+    i_mov (r, count, out_size);
+    rasm_add_label(r, copy_out);                        CMT("copy_out:");
+    i_ldrb(r, a64op_w(byte), a64op_post(ptr, 1));
+    i_add (r, addr, sp, byte);
+    i_ldrb(r, a64op_w(byte), a64op_base(addr));         CMT("byte = buf[tail->map[j]];");
+    for (int o = 0; o < nout; o++)
+        i_strb(r, a64op_w(byte), a64op_post(s->out[o], 1));
+    i_subs(r, count, count, IMM(1));
+    i_bne (r, copy_out);
+    tail_end(s, pixel);
+    i_add(r, sp, sp, IMM(32));
+}
+
 static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry)
 {
     const SwsAArch64TwiddleParams *p = &entry->params;
@@ -325,7 +366,7 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
 
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, l.in_bytes, l.out_bytes);
+    asmgen_row_process(s, nout);
 
     /* Load tbl indices and the clear values from priv. */
     rasm_set_current_node(r, s->setup);
@@ -339,11 +380,9 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
         }
     }
 
-    /* Shuffle one block (in the main loop, and for narrow rows). */
-    RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
-    for (int b = 0; b < 2; b++) {
-        rasm_set_current_node(r, block_nodes[b]);
-
+    /* Shuffle one block. */
+    rasm_set_current_node(r, s->loop);
+    {
         /**
          * On out-of-order cores, prefetch the input when each iteration reads at
          * least a whole cache line. When the output streams to DRAM, the loop is
@@ -351,7 +390,7 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
          * (measured on Cortex-A76). Kernels that read less would prefetch each
          * line more than once, which costs more than it gains in cache.
          */
-        if (!b && !s->inorder && l.in_bytes >= 64) {
+        if (!s->inorder && l.in_bytes >= 64) {
             for (int i = 0; i < l.in_bytes; i += 64) {
                 i_prfm(r, a64prf_pldl1strm(), a64op_off(s->in[0], SHUFFLE_PRFM_DIST + i));
                 CMTF("prefetch input + %d", SHUFFLE_PRFM_DIST + i);
@@ -424,6 +463,8 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
         }
         CMTF("write %d bytes", l.out_bytes);
     }
+
+    asmgen_shuffle_tail(s, nout, ROW_HEADER_SIZE + 16 * num_load);
 }
 
 /*********************************************************************/
@@ -482,7 +523,7 @@ static void asmgen_shuffle_ldst(SwsAArch64Context *s, const SwsAArch64TwiddleEnt
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
 
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, 16 * ni * count, 16 * no * count);
+    asmgen_row_process(s, nout);
 
     /**
      * Set the cleared output elements, which are never loaded into, once
@@ -516,9 +557,8 @@ static void asmgen_shuffle_ldst(SwsAArch64Context *s, const SwsAArch64TwiddleEnt
      * stored with ldp/stp instead of ld1/st1, scheduled for in-order cores,
      * which are the only ones that use this variant.
      */
-    RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
-    for (int b = 0; b < 2; b++) {
-        rasm_set_current_node(r, block_nodes[b]);
+    rasm_set_current_node(r, s->loop);
+    {
         if (ni == 1) {
             RasmOp v[8];
             for (int c = 0; c < count; c++)
@@ -543,6 +583,30 @@ static void asmgen_shuffle_ldst(SwsAArch64Context *s, const SwsAArch64TwiddleEnt
         }
         CMTF("write %d bytes", 16 * no * count);
     }
+
+    /**
+     * Tail, one pixel at a time: each output element is loaded from its
+     * input element, or taken from the clear value (the first element of
+     * the clear values in priv).
+     */
+    RasmOp wval = a64op_gpw(13);
+    RasmOp wclr = a64op_gpw(15);
+    rasm_set_current_node(r, s->tail);
+    if (num_clr)
+        scalar_ldr(r, size, wclr, a64op_off(s->impl, ROW_HEADER_SIZE));
+    const int pixel = tail_begin(s);
+    for (int k = 0; k < no; k++) {
+        RasmOp w = wclr;
+        if (ldst->src[k] >= 0) {
+            w = wval;
+            scalar_ldr(r, size, w, a64op_off(s->in[0], ldst->src[k] * size));
+        }
+        for (int o = 0; o < nout; o++)
+            scalar_str(r, size, w, a64op_post(s->out[o], size));
+        CMTF("out[%d] = %s;", k, ldst->src[k] >= 0 ? "in" : "clear");
+    }
+    i_add(r, s->in[0], s->in[0], IMM(ni * size));
+    tail_end(s, pixel);
 }
 
 /*********************************************************************/
@@ -574,16 +638,26 @@ static void asmgen_row_copy(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *
     rasm_func_begin(r, entry->name, true, false);
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, 64, 64);
+    asmgen_row_process(s, nout);
 
-    RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
-    for (int b = 0; b < 2; b++) {
-        rasm_set_current_node(r, block_nodes[b]);
-        i_ldp(r, v_q(v[0]), v_q(v[1]), a64op_post(s->in[0], 32));
-        i_ldp(r, v_q(v[2]), v_q(v[3]), a64op_post(s->in[0], 32));
-        CMT("read 64 bytes");
-        row_store4(s, nout, v);
-    }
+    rasm_set_current_node(r, s->loop);
+    i_ldp(r, v_q(v[0]), v_q(v[1]), a64op_post(s->in[0], 32));
+    i_ldp(r, v_q(v[2]), v_q(v[3]), a64op_post(s->in[0], 32));
+    CMT("read 64 bytes");
+    row_store4(s, nout, v);
+
+    /* Tail, one byte at a time */
+    RasmOp left  = row_left();
+    RasmOp wbyte = a64op_gpw(13);
+    const int byte = rasm_new_label(r, NULL);
+    rasm_set_current_node(r, s->tail);
+    i_mul (r, left, left, a64op_gpx(4));                CMT("left *= out_size;");
+    rasm_add_label(r, byte);                            CMT("byte:");
+    i_ldrb(r, wbyte, a64op_post(s->in[0], 1));
+    for (int o = 0; o < nout; o++)
+        i_strb(r, wbyte, a64op_post(s->out[o], 1));
+    i_subs(r, left, left, IMM(1));
+    i_bne (r, byte);                                    CMT("if (--left) goto byte;");
 }
 
 /**
@@ -611,7 +685,7 @@ static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry 
     rasm_func_begin(r, entry->name, true, false);
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
     s->extra_regs_count = 0;
-    asmgen_row_process(s, nout, u8in ? 32 : 64, 64);
+    asmgen_row_process(s, nout);
 
     rasm_set_current_node(r, s->setup);
     i_ldp(r, a64op_w(s->tmp0), a64op_w(s->tmp1), a64op_off(s->impl, ROW_HEADER_SIZE));
@@ -621,9 +695,8 @@ static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry 
     if (flags & SWS_TWIDDLE_SHIFT_LEFT)
         i_dup(r, vl, a64op_w(s->tmp1));
 
-    RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
-    for (int b = 0; b < 2; b++) {
-        rasm_set_current_node(r, block_nodes[b]);
+    rasm_set_current_node(r, s->loop);
+    {
         if (u8in) {
             i_ldp(r, v_q(vb[0]), v_q(vb[1]), a64op_post(s->in[0], 32));
             CMT("read 32 bytes");
@@ -649,6 +722,31 @@ static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry 
             i_rev16(r, a64op_make_vec(i, 16, 1), a64op_make_vec(i, 16, 1));
         row_store4(s, nout, v);
     }
+
+    /* Tail, one pixel at a time */
+    RasmOp w      = a64op_gpw(13);
+    RasmOp rshift = a64op_w(s->tmp0);
+    RasmOp lshift = a64op_w(s->tmp1);
+    rasm_set_current_node(r, s->tail);
+    if (flags & (SWS_TWIDDLE_SHIFT_RIGHT | SWS_TWIDDLE_SHIFT_LEFT)) {
+        i_ldp(r, rshift, lshift, a64op_off(s->impl, ROW_HEADER_SIZE));
+        CMT("-rshift, lshift");
+    }
+    if (flags & SWS_TWIDDLE_SHIFT_RIGHT)
+        i_neg(r, rshift, rshift);
+    const int pixel = tail_begin(s);
+    scalar_ldr(r, u8in ? 1 : 2, w, a64op_post(s->in[0], u8in ? 1 : 2));
+    if (flags & SWS_TWIDDLE_SHIFT_SWAP)
+        i_rev16(r, w, w);
+    if (flags & SWS_TWIDDLE_SHIFT_RIGHT)
+        i_lsr(r, w, w, rshift);
+    if (flags & SWS_TWIDDLE_SHIFT_LEFT)
+        i_lsl(r, w, w, lshift);
+    if (flags & SWS_TWIDDLE_SHIFT_SWAPO)
+        i_rev16(r, w, w);
+    for (int o = 0; o < nout; o++)
+        i_strh(r, w, a64op_post(s->out[o], 2));
+    tail_end(s, pixel);
 }
 /*********************************************************************/
 /* Generate all functions described by twiddle_entries.c */
