@@ -123,13 +123,17 @@ static int compile_row(const PlanePlan *plan, SwsCompiledOp *out)
 }
 
 /*********************************************************************/
+void ff_sws_memset16_neon(uint16_t *dst, uint16_t val, size_t count);
+void ff_sws_memset32_neon(uint32_t *dst, uint32_t val, size_t count);
+
 typedef struct PlaneOp {
     enum PlaneKind kind;
     int in;                 /* index in SwsOpExec.in, or -1 */
     int out[4];             /* indices in SwsOpExec.out */
     int num_out;
     int in_size, out_size;  /* bytes per pixel */
-    uint8_t value;          /* PLANE_MEMSET: value of each byte */
+    int memset_size;        /* PLANE_MEMSET: 1 (libc memset()), 2 or 4 */
+    uint32_t value;         /* PLANE_MEMSET: value of each memset_size element */
     SwsCompiledOp comp;     /* twiddle kernel, if any */
 } PlaneOp;
 
@@ -216,7 +220,11 @@ static void run_plane_op(const PlaneOp *op, const SwsOpExec *exec,
             memcpy(dst, in + y * in_stride, bytes);
             break;
         case PLANE_MEMSET:
-            memset(dst, op->value, bytes);
+            switch (op->memset_size) {
+            case 1: memset(dst, op->value, bytes); break;
+            case 2: ff_sws_memset16_neon((uint16_t *) dst, op->value, bytes >> 1); break;
+            case 4: ff_sws_memset32_neon((uint32_t *) dst, op->value, bytes >> 2); break;
+            }
             break;
         default:
             av_unreachable("kernels are handled above");
@@ -231,6 +239,20 @@ static void process_twiddle(const SwsOpExec *exec, const void *priv,
     av_assert1(bx_start == 0 && bx_end == exec->width);
     for (int i = 0; i < p->num_ops; i++)
         run_plane_op(&p->ops[i], exec, bx_end, y_end - y_start);
+}
+
+/**
+ * Element size for the memset of `value` (of `size` bytes): 1 for 8-bit
+ * values and for zero, which use libc memset() (which zeroes whole cache
+ * lines with dc zva), otherwise `size`. Non-zero values with equal bytes
+ * (e.g. 0xffff) are faster with the NEON loop than with libc memset() on
+ * Cortex-A55.
+ */
+static int memset_size(uint32_t *value, int size)
+{
+    const uint32_t mask = size == 4 ? UINT32_MAX : (1u << (8 * size)) - 1;
+    *value &= mask;
+    return *value ? size : 1;
 }
 
 static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp *out)
@@ -263,16 +285,11 @@ static int compile_twiddle(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp 
         memcpy(op->out, plan->out, sizeof(op->out));
 
         switch (plan->kind) {
-        case PLANE_MEMSET: {
+        case PLANE_MEMSET:
             av_assert0(plan->num_out == 1);
-            /* Only 8-bit values and zero, with libc memset() */
-            const int size = plan->out_size;
-            const uint32_t mask = size == 4 ? UINT32_MAX : (1u << (8 * size)) - 1;
-            if (size > 1 && (plan->value & mask))
-                ret = AVERROR(ENOTSUP);
             op->value = plan->value;
+            op->memset_size = memset_size(&op->value, plan->out_size);
             break;
-        }
         default:
             ret = compile_row(plan, &op->comp);
             break;
