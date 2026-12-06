@@ -158,34 +158,6 @@ static int compile_shuffle_ldst(SwsContext *ctx, const SwsUOp *uop,
 }
 
 /**
- * Byte map of one pixel for the scalar tail of the tbl kernel (see
- * SwsAArch64ShuffleTail). Fails if the pixels of the shuffle mask don't
- * all follow the same pattern.
- */
-static int shuffle_tail(const SwsUOp *uop, int in_size, int out_size,
-                        SwsAArch64ShuffleTail *tail)
-{
-    const SwsShuffleMask *data = &uop->data.shuffle;
-    if (in_size > 16 || out_size > 16)
-        return AVERROR(ENOTSUP);
-    memset(tail, 0, sizeof(*tail));
-    for (int j = 0; j < out_size; j++) {
-        const int m = data->mask[j];
-        if (m >= in_size)
-            return AVERROR(ENOTSUP);
-        tail->map[j]   = m < 0 ? 16 + j : m;
-        tail->clear[j] = m < 0 ? data->clear[j] : 0;
-        for (int p = 1; p < data->pixels; p++) {
-            const int pos = p * out_size + j;
-            if (data->mask[pos] != (m < 0 ? m : m + p * in_size) ||
-                (m < 0 && data->clear[pos] != data->clear[j]))
-                return AVERROR(ENOTSUP);
-        }
-    }
-    return 0;
-}
-
-/**
  * tbl kernel. The tbl indices (and the clear values) are kept in vector
  * registers for the whole call. See shuffle_layout() in twiddle_impl.h for
  * more details. The kernel is scheduled for in-order or out-of-order cores
@@ -253,16 +225,11 @@ static int compile_shuffle_tbl(SwsContext *ctx, const SwsUOp *uop,
      */
     const bool clear = par->clear;
     av_assert0(stride <= 16);
-    int in_size, out_size;
-    shuffle_pixel_sizes(uop, &in_size, &out_size);
-    SwsAArch64ShuffleTail tail;
-    if (shuffle_tail(uop, in_size, out_size, &tail) < 0)
-        return AVERROR(ENOTSUP);
-    const size_t tail_offset = ROW_HEADER_SIZE + 16 * (l.num_idx + clear);
-    uint8_t *priv = av_mallocz(tail_offset + sizeof(tail));
+    uint8_t *priv = av_mallocz(ROW_HEADER_SIZE + 16 * (l.num_idx + clear));
     if (!priv)
         return AVERROR(ENOMEM);
-    memcpy(priv + tail_offset, &tail, sizeof(tail));
+    int in_size, out_size;
+    shuffle_pixel_sizes(uop, &in_size, &out_size);
     row_header(priv, pixels, in_size, out_size);
     uint8_t *data = priv + ROW_HEADER_SIZE;
     if (clear) {
