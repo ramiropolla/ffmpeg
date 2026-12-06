@@ -547,6 +547,7 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
 {
     static const char *const kinds[] = {
         [SWS_TWIDDLE_COPY ] = "SWS_TWIDDLE_COPY",
+        [SWS_TWIDDLE_SHIFT] = "SWS_TWIDDLE_SHIFT",
         [SWS_TWIDDLE_TBL  ] = "SWS_TWIDDLE_TBL",
         [SWS_TWIDDLE_LDST ] = "SWS_TWIDDLE_LDST",
     };
@@ -555,6 +556,14 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     switch (p->kind) {
     case SWS_TWIDDLE_COPY:
         snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_copy");
+        break;
+    case SWS_TWIDDLE_SHIFT:
+        snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_shift_%s%s%s%s%s",
+                 p->flags & SWS_TWIDDLE_SHIFT_U8IN  ? "u8_" : "u16_",
+                 p->flags & SWS_TWIDDLE_SHIFT_SWAP  ? "s" : "",
+                 p->flags & SWS_TWIDDLE_SHIFT_RIGHT ? "r" : "",
+                 p->flags & SWS_TWIDDLE_SHIFT_LEFT  ? "l" : "",
+                 p->flags & SWS_TWIDDLE_SHIFT_SWAPO ? "o" : "");
         break;
     case SWS_TWIDDLE_TBL:
         snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_tbl_%u_%u_%u",
@@ -577,6 +586,9 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     av_bprintf(bp, "ENTRY(%-*s", FUNC_NAME_WIDTH, name);
     av_bprintf(bp, " { .kind = %s, .num_out = %u", kinds[p->kind], p->num_out);
     switch (p->kind) {
+    case SWS_TWIDDLE_SHIFT:
+        av_bprintf(bp, ", .flags = 0x%x", p->flags);
+        break;
     case SWS_TWIDDLE_TBL:
         av_bprintf(bp, ", .clear = %u, .read_size = %u, .write_size = %u, .lane_bytes = %u",
                    p->clear, p->read_size, p->write_size, p->lane_bytes);

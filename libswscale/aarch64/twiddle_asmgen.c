@@ -541,7 +541,7 @@ static void asmgen_shuffle_ldst(SwsAArch64Context *s, const SwsAArch64TwiddleEnt
 }
 
 /*********************************************************************/
-/* SWS_TWIDDLE_COPY */
+/* SWS_TWIDDLE_COPY and SWS_TWIDDLE_SHIFT */
 
 /* Store v[0..3] to every output, with post-indexed str q (best on Cortex-A55) */
 static void row_store4(SwsAArch64Context *s, int nout, const RasmOp *v)
@@ -581,15 +581,80 @@ static void asmgen_row_copy(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *
     }
 }
 
+/**
+ * SWS_TWIDDLE_SHIFT: 32 pixels per block of (u8 or u16 input): optional
+ * byte swap, logical right shift, left shift, optional byte swap, written
+ * as u16 to num_out planes. The shift amounts are loaded from priv
+ * (after the row header), the right shift amount negated, for ushl.
+ */
+static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry)
+{
+    const SwsAArch64TwiddleParams *p = &entry->params;
+    const int nout  = p->num_out;
+    const int flags = p->flags;
+    const bool u8in = flags & SWS_TWIDDLE_SHIFT_U8IN;
+    RasmContext *r = s->rctx;
+
+    RasmOp v[4], vb[2];
+    for (int i = 0; i < 4; i++)
+        v[i] = a64op_make_vec(i, 8, 2);
+    for (int i = 0; i < 2; i++)
+        vb[i] = a64op_vec16b(4 + i);
+    const RasmOp vr = a64op_make_vec(30, 8, 2);
+    const RasmOp vl = a64op_make_vec(31, 8, 2);
+
+    rasm_func_begin(r, entry->name, true, false);
+    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+    s->extra_regs_count = 0;
+    asmgen_row_process(s, nout, u8in ? 32 : 64, 64);
+
+    rasm_set_current_node(r, s->setup);
+    i_ldp(r, a64op_w(s->tmp0), a64op_w(s->tmp1), a64op_off(s->impl, ROW_HEADER_SIZE));
+    CMT("-rshift, lshift");
+    if (flags & SWS_TWIDDLE_SHIFT_RIGHT)
+        i_dup(r, vr, a64op_w(s->tmp0));
+    if (flags & SWS_TWIDDLE_SHIFT_LEFT)
+        i_dup(r, vl, a64op_w(s->tmp1));
+
+    RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
+    for (int b = 0; b < 2; b++) {
+        rasm_set_current_node(r, block_nodes[b]);
+        if (u8in) {
+            i_ldp(r, v_q(vb[0]), v_q(vb[1]), a64op_post(s->in[0], 32));
+            CMT("read 32 bytes");
+            for (int i = 0; i < 4; i++) {
+                const RasmOp src = a64op_make_vec(a64op_vec_n(vb[i >> 1]), i & 1 ? 16 : 8, 1);
+                if (i & 1)
+                    i_uxtl2(r, v[i], src);
+                else
+                    i_uxtl(r, v[i], src);
+            }
+        } else {
+            i_ldp(r, v_q(v[0]), v_q(v[1]), a64op_post(s->in[0], 32));
+            i_ldp(r, v_q(v[2]), v_q(v[3]), a64op_post(s->in[0], 32));
+            CMT("read 64 bytes");
+        }
+        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_SWAP && i < 4; i++)
+            i_rev16(r, a64op_make_vec(i, 16, 1), a64op_make_vec(i, 16, 1));
+        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_RIGHT && i < 4; i++)
+            i_ushl(r, v[i], v[i], vr);
+        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_LEFT && i < 4; i++)
+            i_ushl(r, v[i], v[i], vl);
+        for (int i = 0; flags & SWS_TWIDDLE_SHIFT_SWAPO && i < 4; i++)
+            i_rev16(r, a64op_make_vec(i, 16, 1), a64op_make_vec(i, 16, 1));
+        row_store4(s, nout, v);
+    }
+}
 /*********************************************************************/
 /* Generate all functions described by twiddle_entries.c */
 static void asmgen_twiddle(SwsAArch64Context *s)
 {
     for (const SwsAArch64TwiddleEntry *entry = twiddle_entries; entry->name; entry++) {
         switch (entry->params.kind) {
-        case SWS_TWIDDLE_COPY: asmgen_row_copy(s, entry);     break;
-        case SWS_TWIDDLE_TBL:  asmgen_shuffle(s, entry);      break;
-        case SWS_TWIDDLE_LDST: asmgen_shuffle_ldst(s, entry); break;
+        case SWS_TWIDDLE_COPY:  asmgen_row_copy(s, entry);     break;
+        case SWS_TWIDDLE_SHIFT: asmgen_row_shift(s, entry);    break;
+        case SWS_TWIDDLE_TBL:   asmgen_shuffle(s, entry);      break;
+        case SWS_TWIDDLE_LDST:  asmgen_shuffle_ldst(s, entry); break;
         default: av_assert0(0);
         }
         if (s->rctx->error)
