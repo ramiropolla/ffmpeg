@@ -112,13 +112,35 @@ static inline int linear_num_vregs(const SwsAArch64UOpImplParams *params)
 }
 
 /**
+ * Whether the terms of SWS_UOP_LINEAR are emitted interleaved across rows
+ * and vector banks (round-robin by term index), instead of row by row.
+ * Consecutive instructions are then independent, which avoids stalls on
+ * the multiply-accumulate latency on in-order cores. This is done in the
+ * in-order variants (`inorder`) for all types except for the f32
+ * fmul+fadd path.
+ */
+static inline bool linear_interleaved(const SwsAArch64UOpImplParams *params,
+                                      bool inorder)
+{
+    return inorder &&
+           (params->type != SWS_PIXEL_F32 || params->uop == SWS_UOP_LINEAR_FMA);
+}
+
+/**
  * Whether the kernel for these parameters has a separate variant scheduled
  * for in-order cores (listed with ENTRY_PER_CORE() in uops_entries.c). All
  * other kernels have a single version that is used on every core.
  */
 static inline bool has_inorder_variant(const SwsAArch64UOpImplParams *params)
 {
-    return false;
+    switch (params->uop) {
+    case SWS_UOP_LINEAR:
+    case SWS_UOP_LINEAR_FMA:
+        /* The terms are interleaved across rows (see linear_interleaved()). */
+        return params->type != SWS_PIXEL_F32 || params->uop == SWS_UOP_LINEAR_FMA;
+    default:
+        return false;
+    }
 }
 
 /* Multiplication instructions have by-element variants for some types. */
