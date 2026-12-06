@@ -127,6 +127,36 @@ static void shuffle_pixel_sizes(const SwsUOp *uop, int *in_size, int *out_size)
     *out_size = par->write_size / pixels;
 }
 
+/* Structured load/store kernel (in-order cores only, see shuffle_ldst()) */
+static int compile_shuffle_ldst(SwsContext *ctx, const SwsUOp *uop,
+                                int num_out, SwsCompiledOp *out)
+{
+    SwsAArch64TwiddleParams params;
+    if (!twiddle_params_ldst(uop, num_out, &params))
+        return AVERROR(ENOTSUP);
+    const SwsAArch64TwiddleFuncs *funcs = twiddle_lookup(&params);
+    if (!funcs)
+        return AVERROR(ENOTSUP);
+
+    /* The clear value is broadcast to all elements of two vector registers. */
+    const SwsShuffleMask *data = &uop->data.shuffle;
+    const int size = ff_sws_pixel_type_size(params.type);
+    const int64_t clear = shuffle_ldst_clear(data, uop->par.shuffle.write_size / data->pixels, size);
+    uint8_t *priv = av_malloc(ROW_HEADER_SIZE + 32);
+    if (!priv)
+        return AVERROR(ENOMEM);
+    const int elems = 16 / size;
+    row_header(priv, shuffle_ldst_count(&params.ldst) * elems,
+               params.ldst.num_in * size, params.ldst.num_out * size);
+    for (int i = 0; i < 32; i++)
+        priv[ROW_HEADER_SIZE + i] = clear > 0 ? clear >> (8 * (i % size)) : 0;
+
+    *out = row_kernel((SwsOpFunc) funcs->func[1], priv);
+    av_log(ctx, AV_LOG_VERBOSE, "Using ld%d/st%d for the packed shuffle\n",
+           params.ldst.num_in, params.ldst.num_out);
+    return 0;
+}
+
 /**
  * tbl kernel. The tbl indices (and the clear values) are kept in vector
  * registers for the whole call. See shuffle_layout() in twiddle_impl.h for
@@ -229,6 +259,21 @@ static int compile_shuffle_tbl(SwsContext *ctx, const SwsUOp *uop,
 }
 
 /**
+ * Packed shuffle for in-order or out-of-order cores. For in-order cores,
+ * the structured load/store kernel is used where it applies.
+ */
+static int compile_shuffle_kind(SwsContext *ctx, const SwsUOp *uop, int num_out,
+                                bool inorder, SwsCompiledOp *out)
+{
+    if (inorder) {
+        int ret = compile_shuffle_ldst(ctx, uop, num_out, out);
+        if (ret != AVERROR(ENOTSUP))
+            return ret;
+    }
+    return compile_shuffle_tbl(ctx, uop, num_out, inorder, out);
+}
+
+/**
  * Packed shuffle, for the kinds of cores that the thread may run on (see
  * cores.h); on systems with both kinds, chosen on each call.
  */
@@ -237,20 +282,20 @@ static int compile_shuffle(SwsContext *ctx, const SwsUOp *uop, int num_out,
 {
     switch (ff_sws_aarch64_compile_mode()) {
     case SWS_AARCH64_CORES_INORDER:
-        return compile_shuffle_tbl(ctx, uop, num_out, true, out);
+        return compile_shuffle_kind(ctx, uop, num_out, true, out);
     case SWS_AARCH64_CORES_DYNAMIC:
         break;
     default:
-        return compile_shuffle_tbl(ctx, uop, num_out, false, out);
+        return compile_shuffle_kind(ctx, uop, num_out, false, out);
     }
 
     SwsCompiledOp inorder;
-    int ret = compile_shuffle_tbl(ctx, uop, num_out, true, &inorder);
+    int ret = compile_shuffle_kind(ctx, uop, num_out, true, &inorder);
     if (ret < 0)
         return ret;
 
     SwsCompiledOp ooo;
-    ret = compile_shuffle_tbl(ctx, uop, num_out, false, &ooo);
+    ret = compile_shuffle_kind(ctx, uop, num_out, false, &ooo);
     if (ret < 0) {
         ff_sws_compiled_op_unref(&inorder);
         return ret;
