@@ -731,8 +731,28 @@ static void asmgen_uop_cps(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry
 
 /*********************************************************************/
 
-/* Generate all functions described by uops_entries.c */
-static int asmgen(void)
+/* Generate all CPS functions, described by uops_entries.c */
+static void asmgen_cps(SwsAArch64Context *s)
+{
+    /* Generate all process functions using rasm. */
+    asmgen_process_cps(s, SWS_COMP_ELEMS(1));
+    asmgen_process_cps(s, SWS_COMP_ELEMS(2));
+    asmgen_process_cps(s, SWS_COMP_ELEMS(3));
+    asmgen_process_cps(s, SWS_COMP_ELEMS(4));
+
+    /* Generate all functions from uops_entries.c using rasm. */
+    for (const SwsAArch64UOpEntry *entry = uops_entries; entry->name; entry++) {
+        asmgen_uop_cps(s, entry);
+        if (s->rctx->error)
+            return;
+    }
+}
+
+/**
+ * Generate the functions of the backend given by `mode` ("cps" for the
+ * CPS backend in aarch64/ops.c), and print them to stdout.
+ */
+static int asmgen(const char *mode)
 {
     RasmContext *rctx = rasm_alloc();
     if (!rctx)
@@ -744,21 +764,16 @@ static int asmgen(void)
 
     av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
 
-    /* Generate all process functions using rasm. */
-    asmgen_process_cps(&s, SWS_COMP_ELEMS(1));
-    asmgen_process_cps(&s, SWS_COMP_ELEMS(2));
-    asmgen_process_cps(&s, SWS_COMP_ELEMS(3));
-    asmgen_process_cps(&s, SWS_COMP_ELEMS(4));
-
-    /* Generate all functions from uops_entries.c using rasm. */
-    const SwsAArch64UOpEntry *entries = uops_entries;
-    while (entries->name) {
-        asmgen_uop_cps(&s, entries++);
-        if (rctx->error) {
-            ret = rctx->error;
-            goto error;
-        }
+    if (!strcmp(mode, "cps")) {
+        asmgen_cps(&s);
+    } else {
+        fprintf(stderr, "Unknown mode '%s'\n", mode);
+        ret = AVERROR(EINVAL);
+        goto error;
     }
+    ret = rctx->error;
+    if (ret < 0)
+        goto error;
 
     /* Print all rasm functions to stdout. */
     printf("#include \"libavutil/aarch64/asm.S\"\n");
@@ -781,5 +796,9 @@ int main(int argc, char *argv[])
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
 
-    return asmgen();
+    if (argc != 2) {
+        fprintf(stderr, "Usage: %s cps\n", argv[0]);
+        return 1;
+    }
+    return asmgen(argv[1]) < 0;
 }

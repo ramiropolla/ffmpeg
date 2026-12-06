@@ -16,7 +16,7 @@ NEON-OBJS   += aarch64/cores.o                  \
                aarch64/uops_neon.gen.o          \
 
 $(SUBDIR)aarch64/uops_neon.gen.S: $(SUBDIR)aarch64/uops_static$(HOSTEXESUF)
-	$(M)$< > $@.tmp
+	$(M)$< cps > $@.tmp
 	$(CP) $@.tmp $@
 	$(RM) $@.tmp
 
