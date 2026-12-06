@@ -555,6 +555,8 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     case SWS_TWIDDLE_TBL:
         snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_tbl_%u_%u_%u",
                  p->clear, p->read_size, p->write_size);
+        if (p->lane_bytes)
+            av_strlcatf(func_name, sizeof(func_name), "_lane%u", p->lane_bytes);
         break;
     }
     if (p->num_out > 1)
@@ -566,8 +568,8 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     av_bprintf(bp, " { .kind = %s, .num_out = %u", kinds[p->kind], p->num_out);
     switch (p->kind) {
     case SWS_TWIDDLE_TBL:
-        av_bprintf(bp, ", .clear = %u, .read_size = %u, .write_size = %u",
-                   p->clear, p->read_size, p->write_size);
+        av_bprintf(bp, ", .clear = %u, .read_size = %u, .write_size = %u, .lane_bytes = %u",
+                   p->clear, p->read_size, p->write_size, p->lane_bytes);
         break;
     }
     av_bprintf(bp, " })");
