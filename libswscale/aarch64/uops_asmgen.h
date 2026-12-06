@@ -81,6 +81,10 @@ typedef struct SwsAArch64Context {
     RasmOp extra_regs[8];
     int    extra_regs_count;
 
+    /* Twiddle kernels: tail copy functions per number of outputs - 1. */
+    int tail_copy_in[4];
+    int tail_copy_out[4];
+
     /* Vector register dimensions. */
     size_t el_size;
     size_t el_count;

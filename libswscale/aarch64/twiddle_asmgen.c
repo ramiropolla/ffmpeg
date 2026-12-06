@@ -34,6 +34,89 @@ static const char *twiddle_entry_name(const SwsAArch64Context *s,
 /* Whole-row frame of all twiddle kernels (see SwsAArch64RowHeader) */
 
 /**
+ * Stack frame of the tail of the whole-row kernels (see
+ * asmgen_row_process()): buffers for the input and output of one block,
+ * and the saved data pointers.
+ */
+#define TAIL_IN_BUF   0
+#define TAIL_OUT_BUF  SHUFFLE_MAX_BYTES
+#define TAIL_SAVED    (2 * SHUFFLE_MAX_BYTES)
+#define TAIL_FRAME(nout) (TAIL_SAVED + FFALIGN(8 * ((nout) + 1), 16))
+
+/**
+ * Tail copy functions, shared by all whole-row kernels with `nout`
+ * outputs, which call them with bl after allocating TAIL_FRAME(nout)
+ * bytes on the stack. They use the registers of asmgen_row_process():
+ * `tail` pixels, in_size, out_size, the data pointers, tmp0, tmp1 and x13.
+ *
+ * copy_in copies the input of the tail to the stack (without reading past
+ * the end of the row), saves the data pointers, and points them to the
+ * buffers on the stack. copy_out restores the data pointers, and copies
+ * the output of the tail from the stack to every output (without writing
+ * past the end of the row).
+ */
+static int asmgen_tail_copy_in(SwsAArch64Context *s, int nout)
+{
+    RasmContext *r = s->rctx;
+    const SwsCompMask omask = SWS_COMP_ELEMS(nout);
+    char name[64];
+    snprintf(name, sizeof(name), "ff_sws_twiddle_tail_in_x%d_neon", nout);
+    const int func = rasm_func_begin(r, name, false, false);
+    asmgen_process_frame(s, SWS_COMP_ELEMS(1), omask);
+
+    RasmOp tail    = a64op_gpx(15);
+    RasmOp in_size = a64op_gpx(2);
+    RasmOp wbyte   = a64op_gpw(13);
+    RasmOp sp      = a64op_sp();
+    const int copy = rasm_new_label(r, NULL);
+
+    i_mul (r, s->tmp0, tail, in_size);                  CMT("bytes = tail * in_size;");
+    i_add (r, s->tmp1, sp, IMM(TAIL_IN_BUF));
+    rasm_add_label(r, copy);                            CMT("copy:");
+    i_ldrb(r, wbyte, a64op_post(s->in[0], 1));
+    i_strb(r, wbyte, a64op_post(s->tmp1, 1));
+    i_subs(r, s->tmp0, s->tmp0, IMM(1));
+    i_bne (r, copy);
+    i_str (r, s->in[0], a64op_off(sp, TAIL_SAVED));     CMT("save end of input row");
+    LOOP(omask, i) { i_str(r, s->out[i], a64op_off(sp, TAIL_SAVED + 8 * (i + 1))); CMTF("save out[%d]", i); }
+    i_add (r, s->in[0], sp, IMM(TAIL_IN_BUF));
+    LOOP(omask, i) { i_add(r, s->out[i], sp, IMM(TAIL_OUT_BUF)); }
+    i_ret (r);
+    return func;
+}
+
+static int asmgen_tail_copy_out(SwsAArch64Context *s, int nout)
+{
+    RasmContext *r = s->rctx;
+    const SwsCompMask omask = SWS_COMP_ELEMS(nout);
+    char name[64];
+    snprintf(name, sizeof(name), "ff_sws_twiddle_tail_out_x%d_neon", nout);
+    const int func = rasm_func_begin(r, name, false, false);
+    asmgen_process_frame(s, SWS_COMP_ELEMS(1), omask);
+
+    RasmOp tail     = a64op_gpx(15);
+    RasmOp out_size = a64op_gpx(4);
+    RasmOp wbyte    = a64op_gpw(13);
+    RasmOp sp       = a64op_sp();
+
+    i_ldr(r, s->in[0], a64op_off(sp, TAIL_SAVED));      CMT("restore in[0]");
+    LOOP(omask, i) {
+        const int copy = rasm_new_label(r, NULL);
+        i_ldr(r, s->out[i], a64op_off(sp, TAIL_SAVED + 8 * (i + 1))); CMTF("restore out[%d]", i);
+        i_mul(r, s->tmp0, tail, out_size);              CMT("bytes = tail * out_size;");
+        i_add(r, s->tmp1, sp, IMM(TAIL_OUT_BUF));
+        rasm_add_label(r, copy);
+        i_ldrb(r, wbyte, a64op_post(s->tmp1, 1));
+        i_strb(r, wbyte, a64op_post(s->out[i], 1));
+        i_subs(r, s->tmp0, s->tmp0, IMM(1));
+        i_bne (r, copy);
+    }
+    i_mov(r, tail, IMM(0));                             CMT("tail = 0;");
+    i_ret(r);
+    return func;
+}
+
+/**
  * Generate the frame of a whole-row kernel with one input and `nout`
  * outputs, reading `in_bytes` and writing `out_bytes` per block. The
  * caller inserts the code that processes one block (and increments the
@@ -41,10 +124,9 @@ static const char *twiddle_entry_name(const SwsAArch64Context *s,
  *
  * Each row of bx_end - bx_start pixels is processed in blocks of `block`
  * pixels. The pixels after the last whole block (or all pixels of a row
- * narrower than one block) are copied, one byte at a time, into a buffer
- * on the stack; the data pointers are redirected to the stack and the
- * block code runs once more on it; then the output bytes of those pixels
- * are copied back, one byte at a time. The block code is only emitted
+ * narrower than one block) are copied to a buffer on the stack, the block
+ * code runs once more on it, and the output bytes of those pixels are
+ * copied back (see asmgen_tail_copy_in()). The block code is only emitted
  * once.
  */
 static void asmgen_row_process(SwsAArch64Context *s, int nout,
@@ -52,6 +134,7 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
 {
     RasmContext *r = s->rctx;
     const SwsCompMask omask = SWS_COMP_ELEMS(nout);
+    av_assert0(in_bytes <= SHUFFLE_MAX_BYTES && out_bytes <= SHUFFLE_MAX_BYTES);
 
     RasmOp width    = a64op_gpx(6);
     RasmOp left     = a64op_gpx(7);
@@ -59,21 +142,13 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     RasmOp in_size  = a64op_gpx(2);  /* reused from bx_start */
     RasmOp out_size = a64op_gpx(4);  /* reused from bx_end */
     RasmOp tail     = a64op_gpx(15); /* in_bump[1] (unused): tail pixels, or 0 */
-    RasmOp tmp0     = s->tmp0;
-    RasmOp tmp1     = s->tmp1;
-    RasmOp wbyte    = a64op_gpw(13); /* in[1] (unused) */
     RasmOp sp       = a64op_sp();
 
-    /* Stack buffer for the tail */
-    const int in_buf  = 0;
-    const int out_buf = FFALIGN(in_bytes, 16);
-    const int saved   = out_buf + FFALIGN(out_bytes, 16);
-    const int frame   = saved + FFALIGN(8 * (nout + 1), 16);
-
+    /* lr, for the calls to the tail copy functions */
+    s->extra_regs[s->extra_regs_count++] = a64op_lr();
     RasmOp saved_regs[MAX_SAVED_REGS];
     unsigned nsaved = clobbered_regs(s, SWS_COMP_ELEMS(1), omask, saved_regs);
-    if (nsaved)
-        asmgen_prologue(s, saved_regs, nsaved);
+    asmgen_prologue(s, saved_regs, nsaved);
 
     load_regs_mask(s, SWS_COMP_ELEMS(1), sizeof(uint8_t *), "in", s->in, "exec->in", s->exec, offsetof_exec_in);
     load_regs_mask(s, omask, sizeof(uint8_t *), "out", s->out, "exec->out", s->exec, offsetof_exec_out);
@@ -92,9 +167,8 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     const int row      = rasm_new_label(r, NULL);
     const int next     = rasm_new_label(r, NULL);
     const int row_tail = rasm_new_label(r, NULL);
+    const int tail_end = rasm_new_label(r, NULL);
     const int row_end  = rasm_new_label(r, NULL);
-    const int copy_in  = rasm_new_label(r, NULL);
-    const int copy_out = rasm_new_label(r, NULL);
 
     rasm_add_label(r, row);                             CMT("row:");
     i_subs(r, left, width, block);                      CMT("left = width - block;");
@@ -107,43 +181,18 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
 
     rasm_add_label(r, row_tail);                        CMT("row_tail:");
     i_cmp (r, tail, IMM(0));
-    i_bne (r, copy_out);                                CMT("if (tail) goto copy_out;");
+    i_bne (r, tail_end);                                CMT("if (tail) goto tail_end;");
     i_add (r, tail, left, block);                       CMT("tail = left + block; /* remaining pixels */");
     i_cmp (r, tail, IMM(0));
     i_beq (r, row_end);                                 CMT("if (!tail) goto row_end;");
-
-    /* Copy the input of the tail to the stack, and run one more block on it. */
-    i_sub (r, sp, sp, IMM(frame));
-    i_mul (r, tmp0, tail, in_size);                     CMT("bytes = tail * in_size;");
-    i_add (r, tmp1, sp, IMM(in_buf));
-    rasm_add_label(r, copy_in);                         CMT("copy_in:");
-    i_ldrb(r, wbyte, a64op_post(s->in[0], 1));
-    i_strb(r, wbyte, a64op_post(tmp1, 1));
-    i_subs(r, tmp0, tmp0, IMM(1));
-    i_bne (r, copy_in);
-    i_str (r, s->in[0], a64op_off(sp, saved));          CMT("save end of input row");
-    LOOP(omask, i) { i_str(r, s->out[i], a64op_off(sp, saved + 8 * (i + 1))); CMTF("save out[%d]", i); }
-    i_add (r, s->in[0], sp, IMM(in_buf));
-    LOOP(omask, i) { i_add(r, s->out[i], sp, IMM(out_buf)); }
+    i_sub (r, sp, sp, IMM(TAIL_FRAME(nout)));
+    i_bl  (r, rasm_op_label(s->tail_copy_in[nout - 1]));
     i_mov (r, left, IMM(0));                            CMT("left = 0; /* one more block */");
     i_b   (r, rasm_op_label(next));                     CMT("goto next;");
 
-    /* Copy the output of the tail back from the stack. */
-    rasm_add_label(r, copy_out);                        CMT("copy_out:");
-    i_ldr (r, s->in[0], a64op_off(sp, saved));          CMT("restore in[0]");
-    LOOP(omask, i) {
-        const int copy_byte = rasm_new_label(r, NULL);
-        i_ldr(r, s->out[i], a64op_off(sp, saved + 8 * (i + 1))); CMTF("restore out[%d]", i);
-        i_mul(r, tmp0, tail, out_size);                 CMT("bytes = tail * out_size;");
-        i_add(r, tmp1, sp, IMM(out_buf));
-        rasm_add_label(r, copy_byte);
-        i_ldrb(r, wbyte, a64op_post(tmp1, 1));
-        i_strb(r, wbyte, a64op_post(s->out[i], 1));
-        i_subs(r, tmp0, tmp0, IMM(1));
-        i_bne (r, copy_byte);
-    }
-    i_add (r, sp, sp, IMM(frame));
-    i_mov (r, tail, IMM(0));                            CMT("tail = 0;");
+    rasm_add_label(r, tail_end);                        CMT("tail_end:");
+    i_bl  (r, rasm_op_label(s->tail_copy_out[nout - 1]));
+    i_add (r, sp, sp, IMM(TAIL_FRAME(nout)));
 
     rasm_add_label(r, row_end);                         CMT("row_end:");
     i_add(r, s->in[0], s->in[0], s->in_bump[0]);        CMT("in[0] += in_bump[0];");
@@ -151,8 +200,7 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     i_add(r, s->y, s->y, IMM(1));                       CMT("y += 1;");
     i_cmp(r, s->y, s->y_end);                           CMT("if (y != y_end)");
     i_bne(r, row);                                      CMT("    goto row;");
-    if (nsaved)
-        asmgen_epilogue(s, saved_regs, nsaved);
+    asmgen_epilogue(s, saved_regs, nsaved);
     i_ret(r);
 }
 
@@ -651,6 +699,21 @@ static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry 
 /* Generate all functions described by twiddle_entries.c */
 static void asmgen_twiddle(SwsAArch64Context *s)
 {
+    /* Tail copy functions, for each number of outputs used */
+    bool used[4] = { false };
+    for (const SwsAArch64TwiddleEntry *entry = twiddle_entries; entry->name; entry++) {
+        av_assert0(entry->params.num_out >= 1 && entry->params.num_out <= 4);
+        used[entry->params.num_out - 1] = true;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!used[i])
+            continue;
+        s->tail_copy_in[i]  = asmgen_tail_copy_in(s, i + 1);
+        s->tail_copy_out[i] = asmgen_tail_copy_out(s, i + 1);
+        if (s->rctx->error)
+            return;
+    }
+
     for (const SwsAArch64TwiddleEntry *entry = twiddle_entries; entry->name; entry++) {
         /* Generate the variants for both kinds of cores of ENTRY_PER_CORE(). */
         for (int inorder = 0; inorder <= !!entry->name_inorder; inorder++) {
