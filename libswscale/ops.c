@@ -34,12 +34,16 @@
 extern const SwsOpBackend backend_c;
 extern const SwsOpBackend backend_murder;
 extern const SwsOpBackend backend_aarch64;
+extern const SwsOpBackend backend_twiddle;
 extern const SwsOpBackend backend_x86;
 #if CONFIG_SWSCALE_VULKAN
 extern const SwsOpBackend backend_spirv;
 #endif
 
 const SwsOpBackend * const ff_sws_op_backends[] = {
+#if ARCH_AARCH64 && HAVE_NEON
+    &backend_twiddle,
+#endif
     &backend_murder,
 #if ARCH_AARCH64 && HAVE_NEON
     &backend_aarch64,

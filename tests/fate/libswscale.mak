@@ -71,7 +71,7 @@ ifeq ($(ARCH_X86_64),yes)
 SWS_UNSTABLE_BACKENDS-$(HAVE_X86ASM)                 += x86
 endif
 ifeq ($(ARCH_AARCH64),yes)
-SWS_UNSTABLE_BACKENDS-$(HAVE_NEON)                   += aarch64
+SWS_UNSTABLE_BACKENDS-$(HAVE_NEON)                   += aarch64 aarch64_twiddle
 endif
 SWS_UNSTABLE_BACKENDS-$(CONFIG_SWSCALE_VULKAN)       += spirv
 
@@ -131,6 +131,7 @@ FATE_SWS_COVERAGE-$(HAVE_AVX512ICL_EXTERNAL) += fate-sws-coverage-x86-avx512icl
 endif
 ifeq ($(ARCH_AARCH64),yes)
 FATE_SWS_COVERAGE-$(HAVE_NEON)               += fate-sws-coverage-aarch64-neon
+FATE_SWS_COVERAGE-$(HAVE_NEON)               += fate-sws-coverage-aarch64-twiddle
 endif
 
 fate-sws-coverage-x86-sse4:      SWS_COVERAGE = -backends +x86     -cpuflags $(SWS_CPUFLAGS_SSE4)
@@ -138,6 +139,7 @@ fate-sws-coverage-x86-avx2:      SWS_COVERAGE = -backends +x86     -cpuflags $(S
 fate-sws-coverage-x86-avx512:    SWS_COVERAGE = -backends +x86     -cpuflags $(SWS_CPUFLAGS_AVX512)
 fate-sws-coverage-x86-avx512icl: SWS_COVERAGE = -backends +x86     -cpuflags $(SWS_CPUFLAGS_AVX512ICL)
 fate-sws-coverage-aarch64-neon:  SWS_COVERAGE = -backends +aarch64 -cpuflags $(SWS_CPUFLAGS_NEON)
+fate-sws-coverage-aarch64-twiddle: SWS_COVERAGE = -backends +aarch64_twiddle+aarch64 -cpuflags $(SWS_CPUFLAGS_NEON)
 
 $(FATE_SWS_COVERAGE-yes): libswscale/tests/swscale$(EXESUF)
 $(FATE_SWS_COVERAGE-yes): CMD = run libswscale/tests/swscale$(EXESUF) -v 16 -coverage 1 -scaler none -backends memcpy $(SWS_COVERAGE)
@@ -191,7 +193,12 @@ fate-sws-rational64: CMP = null
 FATE_LIBSWSCALE-$(HAVE_INT128) += fate-sws-uops-entries-aarch64
 fate-sws-uops-entries-aarch64: libswscale/tests/sws_uops_aarch64$(EXESUF)
 fate-sws-uops-entries-aarch64: REF = $(SRC_PATH)/libswscale/aarch64/uops_entries.c
-fate-sws-uops-entries-aarch64: CMD = run libswscale/tests/sws_uops_aarch64$(EXESUF)
+fate-sws-uops-entries-aarch64: CMD = run libswscale/tests/sws_uops_aarch64$(EXESUF) cps
+
+FATE_LIBSWSCALE-$(HAVE_INT128) += fate-sws-twiddle-entries-aarch64
+fate-sws-twiddle-entries-aarch64: libswscale/tests/sws_uops_aarch64$(EXESUF)
+fate-sws-twiddle-entries-aarch64: REF = $(SRC_PATH)/libswscale/aarch64/twiddle_entries.c
+fate-sws-twiddle-entries-aarch64: CMD = run libswscale/tests/sws_uops_aarch64$(EXESUF) twiddle
 
 FATE_LIBSWSCALE += $(FATE_LIBSWSCALE-yes)
 FATE_LIBSWSCALE_SAMPLES += $(FATE_LIBSWSCALE_SAMPLES-yes)

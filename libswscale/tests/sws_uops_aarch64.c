@@ -31,7 +31,11 @@
 #include "libswscale/op_list_gen_template.c"
 #include "libswscale/ops_dispatch.h"
 
+#include "libswscale/ops_internal.h"
+
 #include "libswscale/aarch64/uops_impl_conv.c"
+#include "libswscale/aarch64/twiddle_plan.c"
+#include "libswscale/aarch64/twiddle_conv.c"
 
 #ifdef _WIN32
 #include <io.h>
@@ -195,25 +199,37 @@ static int aarch64_uop_impl_cmp(const void *a, const void *b)
     return 0;
 }
 
+/**
+ * The twiddle parameters consist of bytes only (see twiddle_impl.h), so
+ * they can be compared as a whole. The order is that of the fields.
+ */
+static int aarch64_twiddle_cmp(const void *a, const void *b)
+{
+    return memcmp(a, b, sizeof(SwsAArch64TwiddleParams));
+}
+
 /*********************************************************************/
 struct EnumPriv {
     struct AVTreeNode *root;
     AVMutex lock;
+    bool twiddle; /* collect the twiddle kernels instead of the CPS ones */
 };
 
-/* Insert the SwsAArch64UOpImplParams structure into the AVTreeNode. */
-static int aarch64_collect_uop(const SwsAArch64UOpImplParams *params, struct EnumPriv *s)
+/* Insert a copy of the `size` bytes of parameters into the AVTreeNode. */
+static int collect_params(const void *params, size_t size,
+                          int (*cmp)(const void *, const void *),
+                          struct EnumPriv *s)
 {
     int ret = 0;
 
     struct AVTreeNode *node = av_tree_node_alloc();
-    SwsAArch64UOpImplParams *copy = av_memdup(params, sizeof(*params));
+    void *copy = av_memdup(params, size);
     if (!node || !copy) {
         ret = AVERROR(ENOMEM);
         goto error;
     }
     ff_mutex_lock(&s->lock);
-    av_tree_insert(&s->root, copy, aarch64_uop_impl_cmp, &node);
+    av_tree_insert(&s->root, copy, cmp, &node);
     ff_mutex_unlock(&s->lock);
     if (!node)
         copy = NULL;
@@ -224,19 +240,57 @@ error:
     return ret;
 }
 
+static int aarch64_collect_uop(const SwsAArch64UOpImplParams *params, struct EnumPriv *s)
+{
+    return collect_params(params, sizeof(*params), aarch64_uop_impl_cmp, s);
+}
+
+static int aarch64_collect_twiddle(const SwsAArch64TwiddleParams *params, struct EnumPriv *s)
+{
+    return collect_params(params, sizeof(*params), aarch64_twiddle_cmp, s);
+}
+
+/* Collect the twiddle kernels used for `ops` (see aarch64/twiddle.c) */
+static int collect_twiddle(SwsContext *ctx, const SwsOpList *ops, struct EnumPriv *s)
+{
+    const SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
+    PlanePlan plans[4];
+    int num_plans;
+    int ret = plan_planes(ctx, ops, flags, plans, &num_plans);
+    if (ret < 0)
+        return ret == AVERROR(ENOTSUP) ? 0 : ret;
+
+    for (int i = 0; i < num_plans; i++) {
+        const PlanePlan *plan = &plans[i];
+        SwsAArch64TwiddleParams params;
+        if (twiddle_params_row(plan, &params)) {
+            ret = aarch64_collect_twiddle(&params, s);
+            if (ret < 0)
+                return ret;
+        }
+    }
+    return 0;
+}
+
 static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
                                SwsCompiledOp *out)
 {
     struct EnumPriv *s = ctx->opaque;
     int ret;
 
+    *out = (SwsCompiledOp) { 0 };
+    if (s->twiddle)
+        return collect_twiddle(ctx, ops, s);
+
+    /* Same flags as compile_ops_aarch64() in aarch64/ops.c */
+    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
+    if (!(ctx->flags & SWS_BITEXACT))
+        flags |= SWS_UOP_FLAG_FMA;
+
     SwsUOpList *uops = ff_sws_uop_list_alloc();
     if (!uops)
         return AVERROR(ENOMEM);
 
-    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
-    if (!(ctx->flags & SWS_BITEXACT))
-        flags |= SWS_UOP_FLAG_FMA;
     ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret == AVERROR(ENOTSUP)) {
         ret = 0;
@@ -266,7 +320,6 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
         }
     }
 
-    *out = (SwsCompiledOp) { 0 };
     ret = 0;
 
 end:
@@ -484,6 +537,28 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
     av_bprintf(bp, " })");
 }
 
+static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
+{
+    static const char *const kinds[] = {
+        [SWS_TWIDDLE_COPY ] = "SWS_TWIDDLE_COPY",
+    };
+
+    char func_name[64];
+    switch (p->kind) {
+    case SWS_TWIDDLE_COPY:
+        snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_copy");
+        break;
+    }
+    if (p->num_out > 1)
+        av_strlcatf(func_name, sizeof(func_name), "_x%u", p->num_out);
+
+    char name[sizeof(func_name) + 8];
+    snprintf(name, sizeof(name), "%s_neon,", func_name);
+    av_bprintf(bp, "ENTRY(%-*s", FUNC_NAME_WIDTH, name);
+    av_bprintf(bp, " { .kind = %s, .num_out = %u", kinds[p->kind], p->num_out);
+    av_bprintf(bp, " })");
+}
+
 /* Serialize SwsAArch64UOpImplParams for one function. */
 static int print_uop(void *opaque, void *elem)
 {
@@ -501,6 +576,23 @@ static int print_uop(void *opaque, void *elem)
     return 0;
 }
 
+/* Serialize SwsAArch64TwiddleParams for one function. */
+static int print_twiddle(void *opaque, void *elem)
+{
+    SwsAArch64TwiddleParams *params = (SwsAArch64TwiddleParams *) elem;
+    FILE *fp = (FILE *) opaque;
+
+    AVBPrint bp;
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    serialize_twiddle(&bp, params);
+    fprintf(fp, "%s\n", bp.str);
+    av_bprint_finalize(&bp, NULL);
+
+    av_free(params);
+
+    return 0;
+}
+
 /*********************************************************************/
 int main(int argc, char *argv[])
 {
@@ -510,6 +602,12 @@ int main(int argc, char *argv[])
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+
+    if (argc != 2 || (strcmp(argv[1], "cps") && strcmp(argv[1], "twiddle"))) {
+        fprintf(stderr, "Usage: %s cps|twiddle\n", argv[0]);
+        return 1;
+    }
+    s.twiddle = !strcmp(argv[1], "twiddle");
 
     if (ff_mutex_init(&s.lock, NULL))
         return 1;
@@ -542,14 +640,15 @@ int main(int argc, char *argv[])
 
     /**
      * Generate a C file with all the unique function parameter entries
-     * collected by aarch64_collect_uop().
+     * collected by aarch64_collect_uop() or aarch64_collect_twiddle().
      */
     printf("/*\n");
     printf(" * This file is automatically generated. Do not edit manually.\n");
-    printf(" * To regenerate, run: make fate-sws-uops-entries-aarch64 GEN=1\n");
+    printf(" * To regenerate, run: make fate-sws-%s-entries-aarch64 GEN=1\n",
+           s.twiddle ? "twiddle" : "uops");
     printf(" */\n");
     printf("\n");
-    av_tree_enumerate(s.root, stdout, NULL, print_uop);
+    av_tree_enumerate(s.root, stdout, NULL, s.twiddle ? print_twiddle : print_uop);
 
     ff_sws_graph_free(&graph);
 

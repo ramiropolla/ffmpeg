@@ -13,10 +13,17 @@ NEON-OBJS   += aarch64/hscale.o                 \
 
 NEON-OBJS   += aarch64/cores.o                  \
                aarch64/ops.o                    \
+               aarch64/twiddle.o                \
+               aarch64/twiddle_neon.gen.o       \
                aarch64/uops_neon.gen.o          \
 
 $(SUBDIR)aarch64/uops_neon.gen.S: $(SUBDIR)aarch64/uops_static$(HOSTEXESUF)
 	$(M)$< cps > $@.tmp
+	$(CP) $@.tmp $@
+	$(RM) $@.tmp
+
+$(SUBDIR)aarch64/twiddle_neon.gen.S: $(SUBDIR)aarch64/uops_static$(HOSTEXESUF)
+	$(M)$< twiddle > $@.tmp
 	$(CP) $@.tmp $@
 	$(RM) $@.tmp
 

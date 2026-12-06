@@ -115,13 +115,14 @@ static void *av_dynarray2_add(void **tab_ptr, int *nb_ptr, size_t elem_size,
 #include "rasm.c"
 #include "rasm_print.c"
 #include "uops_impl.h"
+#include "twiddle_impl.h"
 
 /**
- * Implementation parameters for all exported functions. This list is
+ * Implementation parameters for all exported functions. These lists are
  * compiled by performing a dummy run of all conversions in sws_ops and
  * collecting all functions that need to be generated. This is achieved
  * by running:
- *   make fate-sws-uops-entries-aarch64 GEN=1
+ *   make fate-sws-uops-entries-aarch64 fate-sws-twiddle-entries-aarch64 GEN=1
  */
 typedef struct SwsAArch64UOpEntry {
     const char *name;
@@ -131,6 +132,18 @@ typedef struct SwsAArch64UOpEntry {
 static const SwsAArch64UOpEntry uops_entries[] = {
 #define ENTRY(fname, ...) { .name = #fname, .params = __VA_ARGS__ },
 #include "uops_entries.c"
+#undef ENTRY
+    { NULL }
+};
+
+typedef struct SwsAArch64TwiddleEntry {
+    const char *name;
+    SwsAArch64TwiddleParams params;
+} SwsAArch64TwiddleEntry;
+
+static const SwsAArch64TwiddleEntry twiddle_entries[] = {
+#define ENTRY(fname, ...) { .name = #fname, .params = __VA_ARGS__ },
+#include "twiddle_entries.c"
 #undef ENTRY
     { NULL }
 };
@@ -613,6 +626,9 @@ static void asmgen_process_cps(SwsAArch64Context *s, SwsCompMask mask)
 }
 
 /*********************************************************************/
+#include "twiddle_asmgen.c"
+
+/*********************************************************************/
 static void asmgen_uop_cps(SwsAArch64Context *s, const SwsAArch64UOpEntry *entry)
 {
     const SwsAArch64UOpImplParams *p = &entry->params;
@@ -749,8 +765,8 @@ static void asmgen_cps(SwsAArch64Context *s)
 }
 
 /**
- * Generate the functions of the backend given by `mode` ("cps" for the
- * CPS backend in aarch64/ops.c), and print them to stdout.
+ * Generate the functions of the CPS backend (mode "cps") or of the twiddle
+ * backend (mode "twiddle"), and print them to stdout.
  */
 static int asmgen(const char *mode)
 {
@@ -766,6 +782,8 @@ static int asmgen(const char *mode)
 
     if (!strcmp(mode, "cps")) {
         asmgen_cps(&s);
+    } else if (!strcmp(mode, "twiddle")) {
+        asmgen_twiddle(&s);
     } else {
         fprintf(stderr, "Unknown mode '%s'\n", mode);
         ret = AVERROR(EINVAL);
@@ -797,7 +815,7 @@ int main(int argc, char *argv[])
 #endif
 
     if (argc != 2) {
-        fprintf(stderr, "Usage: %s cps\n", argv[0]);
+        fprintf(stderr, "Usage: %s cps|twiddle\n", argv[0]);
         return 1;
     }
     return asmgen(argv[1]) < 0;

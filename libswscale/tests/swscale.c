@@ -647,6 +647,7 @@ static const char *backend_name(SwsBackend backend)
     case SWS_BACKEND_X86:     return "x86";
     case SWS_BACKEND_AARCH64: return "aarch64";
     case SWS_BACKEND_SPIRV:   return "spirv";
+    case SWS_BACKEND_AARCH64_TWIDDLE: return "aarch64_twiddle";
     default:                  return "unknown";
     }
 }
