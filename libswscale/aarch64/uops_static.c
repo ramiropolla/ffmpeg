@@ -767,13 +767,13 @@ static void asmgen_cps(SwsAArch64Context *s)
  * Generate the functions of the CPS backend (mode "cps") or of the twiddle
  * backend (mode "twiddle"), and print them to stdout.
  */
-static int asmgen(const char *mode)
+static int asmgen(const char *mode, int prfm_dist)
 {
     RasmContext *rctx = rasm_alloc();
     if (!rctx)
         return AVERROR(ENOMEM);
 
-    SwsAArch64Context s = { .rctx = rctx };
+    SwsAArch64Context s = { .rctx = rctx, .prfm_dist = prfm_dist };
     AVBPrint bp;
     int ret;
 
@@ -813,9 +813,20 @@ int main(int argc, char *argv[])
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
 
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s cps|twiddle\n", argv[0]);
+    /**
+     * -prfm <bytes>: prefetch the input of the twiddle tbl shuffles <bytes>
+     * ahead. Whether this helps depends on the core and on the memory
+     * system (for example, it helps the Cortex-A76 of RK3588 at 1920x1080
+     * with 1024, but not the Cortex-A78 of MT8189, and it only slows down
+     * Cortex-A55), so it is not used by the build. It is meant for
+     * regenerating the kernels for a known board and core.
+     */
+    int prfm_dist = 0;
+    if (argc == 4 && !strcmp(argv[2], "-prfm"))
+        prfm_dist = atoi(argv[3]);
+    if ((argc != 2 && argc != 4) || (argc == 4 && prfm_dist <= 0)) {
+        fprintf(stderr, "Usage: %s cps|twiddle [-prfm <bytes>]\n", argv[0]);
         return 1;
     }
-    return asmgen(argv[1]) < 0;
+    return asmgen(argv[1], prfm_dist) < 0;
 }

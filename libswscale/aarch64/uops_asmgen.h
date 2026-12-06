@@ -43,6 +43,12 @@ typedef struct SwsAArch64UOpRegs {
 typedef struct SwsAArch64Context {
     RasmContext *rctx;
 
+    /**
+     * Distance in bytes of the input prefetch in the twiddle tbl shuffle,
+     * or 0 for no prefetch (see asmgen_shuffle()).
+     */
+    int prfm_dist;
+
     /* SwsOpFunc arguments. */
     RasmOp exec;
     RasmOp impl;
