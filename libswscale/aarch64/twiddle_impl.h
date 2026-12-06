@@ -36,8 +36,9 @@
  * size of 1 and without over-read or over-write, so that the dispatcher
  * calls them once per slice for whole rows. They process each row in
  * blocks, and the pixels after the last whole block with one more block
- * on a copy of them in a buffer on the stack. Their private data starts
- * with this header.
+ * that overlaps the previous one (or, for rows narrower than one block,
+ * with one block on a copy of the row in a buffer on the stack). Their
+ * private data starts with this header.
  */
 typedef struct SwsAArch64RowHeader {
     uint32_t block;     /* pixels per block */

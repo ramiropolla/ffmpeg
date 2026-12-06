@@ -34,7 +34,7 @@ static const char *twiddle_entry_name(const SwsAArch64Context *s,
 /* Whole-row frame of all twiddle kernels (see SwsAArch64RowHeader) */
 
 /**
- * Stack frame of the tail of the whole-row kernels (see
+ * Stack frame for the rows narrower than one block (see
  * asmgen_row_process()): buffers for the input and output of one block,
  * and the saved data pointers.
  */
@@ -44,15 +44,16 @@ static const char *twiddle_entry_name(const SwsAArch64Context *s,
 #define TAIL_FRAME(nout) (TAIL_SAVED + FFALIGN(8 * ((nout) + 1), 16))
 
 /**
- * Tail copy functions, shared by all whole-row kernels with `nout`
- * outputs, which call them with bl after allocating TAIL_FRAME(nout)
- * bytes on the stack. They use the registers of asmgen_row_process():
- * `tail` pixels, in_size, out_size, the data pointers, tmp0, tmp1 and x13.
+ * Copy functions for the rows narrower than one block, shared by all
+ * whole-row kernels with `nout` outputs, which call them with bl after
+ * allocating TAIL_FRAME(nout) bytes on the stack. They use the registers
+ * of asmgen_row_process(): `tail` (the pixels of the row), in_size,
+ * out_size, the data pointers, tmp0, tmp1 and x13.
  *
- * copy_in copies the input of the tail to the stack (without reading past
+ * copy_in copies the input of the row to the stack (without reading past
  * the end of the row), saves the data pointers, and points them to the
  * buffers on the stack. copy_out restores the data pointers, and copies
- * the output of the tail from the stack to every output (without writing
+ * the output of the row from the stack to every output (without writing
  * past the end of the row).
  */
 static int asmgen_tail_copy_in(SwsAArch64Context *s, int nout)
@@ -123,11 +124,12 @@ static int asmgen_tail_copy_out(SwsAArch64Context *s, int nout)
  * data pointers by one block) at s->loop, and the setup code at s->setup.
  *
  * Each row of bx_end - bx_start pixels is processed in blocks of `block`
- * pixels. The pixels after the last whole block (or all pixels of a row
- * narrower than one block) are copied to a buffer on the stack, the block
- * code runs once more on it, and the output bytes of those pixels are
- * copied back (see asmgen_tail_copy_in()). The block code is only emitted
- * once.
+ * pixels. The pixels after the last whole block are processed by stepping
+ * the pointers back and running one more block, which ends at the end of
+ * the row and rewrites some output pixels with the same values. A row
+ * narrower than one block is copied to a buffer on the stack, the block
+ * code runs once on it, and the output bytes of the row are copied back
+ * (see asmgen_tail_copy_in()). The block code is only emitted once.
  */
 static void asmgen_row_process(SwsAArch64Context *s, int nout,
                                int in_bytes, int out_bytes)
@@ -141,7 +143,7 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     RasmOp block    = a64op_gpx(8);
     RasmOp in_size  = a64op_gpx(2);  /* reused from bx_start */
     RasmOp out_size = a64op_gpx(4);  /* reused from bx_end */
-    RasmOp tail     = a64op_gpx(15); /* in_bump[1] (unused): tail pixels, or 0 */
+    RasmOp tail     = a64op_gpx(15); /* in_bump[1] (unused): pixels of a narrow row, or 0 */
     RasmOp sp       = a64op_sp();
 
     /* lr, for the calls to the tail copy functions */
@@ -164,33 +166,44 @@ static void asmgen_row_process(SwsAArch64Context *s, int nout,
     i_mov(r, tail, IMM(0));                             CMT("tail = 0;");
     s->setup = rasm_get_current_node(r);
 
-    const int row      = rasm_new_label(r, NULL);
-    const int next     = rasm_new_label(r, NULL);
-    const int row_tail = rasm_new_label(r, NULL);
-    const int tail_end = rasm_new_label(r, NULL);
-    const int row_end  = rasm_new_label(r, NULL);
+    const int row       = rasm_new_label(r, NULL);
+    const int next      = rasm_new_label(r, NULL);
+    const int small     = rasm_new_label(r, NULL);
+    const int small_end = rasm_new_label(r, NULL);
+    const int row_end   = rasm_new_label(r, NULL);
 
     rasm_add_label(r, row);                             CMT("row:");
     i_subs(r, left, width, block);                      CMT("left = width - block;");
-    i_blo (r, row_tail);                                CMT("if (width < block) goto row_tail;");
+    i_blo (r, small);                                   CMT("if (width < block) goto small;");
 
     rasm_add_label(r, next);                            CMT("next:");
     s->loop = rasm_get_current_node(r);
     i_subs(r, left, left, block);                       CMT("left -= block;");
     i_bhs (r, next);                                    CMT("if (left >= 0) goto next;");
+    i_cmp (r, tail, IMM(0));
+    i_bne (r, small_end);                               CMT("if (tail) goto small_end;");
 
-    rasm_add_label(r, row_tail);                        CMT("row_tail:");
-    i_cmp (r, tail, IMM(0));
-    i_bne (r, tail_end);                                CMT("if (tail) goto tail_end;");
-    i_add (r, tail, left, block);                       CMT("tail = left + block; /* remaining pixels */");
-    i_cmp (r, tail, IMM(0));
-    i_beq (r, row_end);                                 CMT("if (!tail) goto row_end;");
-    i_sub (r, sp, sp, IMM(TAIL_FRAME(nout)));
-    i_bl  (r, rasm_op_label(s->tail_copy_in[nout - 1]));
+    /* Pixels after the last whole block: one more block, ending at the end of the row. */
+    i_add (r, left, left, block);                       CMT("left += block; /* remaining pixels */");
+    i_cmp (r, left, IMM(0));
+    i_beq (r, row_end);                                 CMT("if (!left) goto row_end;");
+    i_sub (r, s->tmp0, block, left);                    CMT("back = block - left;");
+    i_mul (r, s->tmp1, s->tmp0, in_size);
+    i_sub (r, s->in[0], s->in[0], s->tmp1);             CMT("in[0] -= back * in_size;");
+    i_mul (r, s->tmp1, s->tmp0, out_size);
+    LOOP(omask, i) { i_sub(r, s->out[i], s->out[i], s->tmp1); CMTF("out[%d] -= back * out_size;", i); }
     i_mov (r, left, IMM(0));                            CMT("left = 0; /* one more block */");
     i_b   (r, rasm_op_label(next));                     CMT("goto next;");
 
-    rasm_add_label(r, tail_end);                        CMT("tail_end:");
+    /* Row narrower than one block: one block on a copy on the stack. */
+    rasm_add_label(r, small);                           CMT("small:");
+    i_mov (r, tail, width);                             CMT("tail = width;");
+    i_sub (r, sp, sp, IMM(TAIL_FRAME(nout)));
+    i_bl  (r, rasm_op_label(s->tail_copy_in[nout - 1]));
+    i_mov (r, left, IMM(0));                            CMT("left = 0; /* one block */");
+    i_b   (r, rasm_op_label(next));                     CMT("goto next;");
+
+    rasm_add_label(r, small_end);                       CMT("small_end:");
     i_bl  (r, rasm_op_label(s->tail_copy_out[nout - 1]));
     i_add (r, sp, sp, IMM(TAIL_FRAME(nout)));
 
