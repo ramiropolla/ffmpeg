@@ -141,6 +141,10 @@ static bool plan_same(const PlanePlan *a, const PlanePlan *b)
     switch (a->kind) {
     case PLANE_COPY:
         return true;
+    case PLANE_SHUFFLE:
+        return !ff_sws_uop_cmp(&a->shuffle, &b->shuffle) &&
+               !memcmp(&a->shuffle.data.shuffle, &b->shuffle.data.shuffle,
+                       sizeof(a->shuffle.data.shuffle));
     default:
         return false;
     }

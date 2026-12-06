@@ -261,7 +261,6 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
     const SwsAArch64TwiddleParams *p = &entry->params;
     const int nout = p->num_out;
     RasmContext *r = s->rctx;
-    av_assert0(nout == 1);
 
     SwsAArch64ShuffleLayout l;
     const bool clear = p->clear;
@@ -391,22 +390,38 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
             }                                                                                 \
         } while (0)
 
-        /**
-         * Store each pair of output vector registers right after computing
-         * it. Storing all of them at the end of the iteration can drop
-         * Cortex-A55 out of write streaming mode, depending on the output
-         * alignment.
-         */
-        for (int k = 0; k < l.num_out; k += 2) {
-            const int n = FFMIN(2, l.num_out - k);
-            for (int j = k; j < k + n; j++)
+        if (nout == 1) {
+            /**
+             * Store each pair of output vector registers right after
+             * computing it. Storing all of them at the end of the iteration
+             * can drop Cortex-A55 out of write streaming mode, depending on
+             * the output alignment.
+             */
+            for (int k = 0; k < l.num_out; k += 2) {
+                const int n = FFMIN(2, l.num_out - k);
+                for (int j = k; j < k + n; j++)
+                    SHUFFLE_TBL(j);
+                SHUFFLE_STORE(s->out[0], k, n);
+            }
+        } else {
+            /**
+             * With several outputs, store the whole block of each output
+             * at once: alternating 32-byte pieces between the outputs is
+             * more than twice as slow on Cortex-A55.
+             */
+            for (int j = 0; j < l.num_out; j++)
                 SHUFFLE_TBL(j);
-            SHUFFLE_STORE(s->out[0], k, n);
+            for (int o = 0; o < nout; o++) {
+                for (int k = 0; k < l.num_out; k += 2)
+                    SHUFFLE_STORE(s->out[o], k, FFMIN(2, l.num_out - k));
+            }
         }
 #undef SHUFFLE_TBL
 #undef SHUFFLE_STORE
-        if (!s->inorder && !(l.out_bytes & 15))
-            i_add(r, s->out[0], s->out[0], IMM(l.out_bytes));
+        for (int o = 0; o < nout; o++) {
+            if (!s->inorder && !(l.out_bytes & 15))
+                i_add(r, s->out[o], s->out[o], IMM(l.out_bytes));
+        }
         CMTF("write %d bytes", l.out_bytes);
     }
 }
