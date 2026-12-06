@@ -131,6 +131,9 @@ static inline bool twiddle_has_inorder_variant(const SwsAArch64TwiddleParams *p)
  */
 #define SHUFFLE_MAX_BYTES 128
 
+/* Distance in bytes of the input prefetch (see asmgen_shuffle()). */
+#define SHUFFLE_PRFM_DIST 1024
+
 typedef struct SwsAArch64ShuffleLayout {
     int groups;     /* number of shuffle groups per iteration */
     int in_bytes;   /* input bytes per iteration */
