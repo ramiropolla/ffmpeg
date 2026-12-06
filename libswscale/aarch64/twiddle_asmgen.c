@@ -252,30 +252,42 @@ static void shuffle_store(SwsAArch64Context *s, bool inorder, RasmOp ptr,
 }
 
 /**
- * Tail of the tbl shuffle, one pixel at a time. The input pixel (at most
- * 16 bytes) is copied to a buffer on the stack, followed by the clear
- * values of one output pixel, and each output byte is then taken from that
- * buffer with the byte map from priv (at `map_offset`, followed by the
- * clear values, see SwsAArch64ShuffleTail).
+ * Tail of the tbl shuffle, one pixel at a time, shared by all tbl kernels
+ * with `nout` outputs, which call it with bl. The input pixel (at most 16
+ * bytes) is copied to a buffer on the stack, followed by the clear values
+ * of one output pixel, and each output byte is then taken from that buffer
+ * with the byte map (see SwsAArch64ShuffleTail), whose address the caller
+ * passes in tmp0.
+ *
+ * It takes the registers of the tail of asmgen_row_process(), and
+ * increments in[0] and out[] by `left` pixels.
  */
-static void asmgen_shuffle_tail(SwsAArch64Context *s, int nout, int map_offset)
+static int asmgen_shuffle_tail_func(SwsAArch64Context *s, int nout)
 {
     RasmContext *r = s->rctx;
+
+    char name[64];
+    snprintf(name, sizeof(name), "ff_sws_twiddle_tbl_tail%s_neon",
+             nout > 1 ? (nout == 3 ? "_x3" : nout == 2 ? "_x2" : "_x4") : "");
+    const int func = rasm_func_begin(r, name, false, false);
+    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+
     RasmOp in_size  = a64op_gpx(2);
     RasmOp out_size = a64op_gpx(4);
-    RasmOp ptr      = s->tmp0;
-    RasmOp addr     = s->tmp1;
+    RasmOp map      = s->tmp0;
+    RasmOp ptr      = s->tmp1;
     RasmOp count    = a64op_gpx(15);
     RasmOp byte     = a64op_gpx(13);
     RasmOp sp       = a64op_sp();
 
-    rasm_set_current_node(r, s->tail);
-    i_sub(r, sp, sp, IMM(32));
-    i_ldp(r, s->tmp0, s->tmp1, a64op_off(s->impl, map_offset + 16));
-    i_stp(r, s->tmp0, s->tmp1, a64op_off(sp, 16));     CMT("buf[16..31] = tail->clear;");
-    const int pixel = tail_begin(s);
+    const int pixel    = rasm_new_label(r, NULL);
     const int copy_in  = rasm_new_label(r, NULL);
     const int copy_out = rasm_new_label(r, NULL);
+
+    i_sub (r, sp, sp, IMM(32));
+    i_ldp (r, byte, count, a64op_off(map, 16));
+    i_stp (r, byte, count, a64op_off(sp, 16));          CMT("buf[16..31] = tail->clear;");
+    rasm_add_label(r, pixel);                           CMT("pixel:");
     i_add (r, ptr, sp, IMM(0));
     i_mov (r, count, in_size);
     rasm_add_label(r, copy_in);                         CMT("copy_in:");
@@ -283,21 +295,25 @@ static void asmgen_shuffle_tail(SwsAArch64Context *s, int nout, int map_offset)
     i_strb(r, a64op_w(byte), a64op_post(ptr, 1));      CMT("buf[i] = *in[0]++;");
     i_subs(r, count, count, IMM(1));
     i_bne (r, copy_in);
-    i_add (r, ptr, s->impl, IMM(map_offset));
     i_mov (r, count, out_size);
     rasm_add_label(r, copy_out);                        CMT("copy_out:");
-    i_ldrb(r, a64op_w(byte), a64op_post(ptr, 1));
-    i_add (r, addr, sp, byte);
-    i_ldrb(r, a64op_w(byte), a64op_base(addr));         CMT("byte = buf[tail->map[j]];");
+    i_ldrb(r, a64op_w(byte), a64op_post(map, 1));
+    i_add (r, ptr, sp, byte);
+    i_ldrb(r, a64op_w(byte), a64op_base(ptr));         CMT("byte = buf[tail->map[j]];");
     for (int o = 0; o < nout; o++)
         i_strb(r, a64op_w(byte), a64op_post(s->out[o], 1));
     i_subs(r, count, count, IMM(1));
     i_bne (r, copy_out);
-    tail_end(s, pixel);
-    i_add(r, sp, sp, IMM(32));
+    i_sub (r, map, map, out_size);                      CMT("rewind map");
+    i_subs(r, row_left(), row_left(), IMM(1));
+    i_bne (r, pixel);                                   CMT("if (--left) goto pixel;");
+    i_add (r, sp, sp, IMM(32));
+    i_ret (r);
+    return func;
 }
 
-static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry)
+static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry,
+                           int tail_func)
 {
     const SwsAArch64TwiddleParams *p = &entry->params;
     const int nout = p->num_out;
@@ -366,6 +382,7 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
     asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
 
     s->extra_regs_count = 0;
+    s->extra_regs[s->extra_regs_count++] = a64op_lr(); /* for the tail call */
     asmgen_row_process(s, nout);
 
     /* Load tbl indices and the clear values from priv. */
@@ -464,7 +481,11 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
         CMTF("write %d bytes", l.out_bytes);
     }
 
-    asmgen_shuffle_tail(s, nout, ROW_HEADER_SIZE + 16 * num_load);
+    /* Tail (see asmgen_shuffle_tail_func()) */
+    rasm_set_current_node(r, s->tail);
+    i_add(r, s->tmp0, s->impl, IMM(ROW_HEADER_SIZE + 16 * num_load));
+    CMT("tmp0 = &priv->tail;");
+    i_bl (r, rasm_op_label(tail_func));
 }
 
 /*********************************************************************/
@@ -752,6 +773,18 @@ static void asmgen_row_shift(SwsAArch64Context *s, const SwsAArch64TwiddleEntry 
 /* Generate all functions described by twiddle_entries.c */
 static void asmgen_twiddle(SwsAArch64Context *s)
 {
+    /* Shared tails of the tbl kernels, per number of outputs */
+    int tbl_tail[5] = { -1, -1, -1, -1, -1 };
+    for (const SwsAArch64TwiddleEntry *entry = twiddle_entries; entry->name; entry++) {
+        const int nout = entry->params.num_out;
+        if (entry->params.kind != SWS_TWIDDLE_TBL || tbl_tail[nout] >= 0)
+            continue;
+        av_assert0(nout >= 1 && nout <= 4);
+        tbl_tail[nout] = asmgen_shuffle_tail_func(s, nout);
+        if (s->rctx->error)
+            return;
+    }
+
     for (const SwsAArch64TwiddleEntry *entry = twiddle_entries; entry->name; entry++) {
         /* Generate the variants for both kinds of cores of ENTRY_PER_CORE(). */
         for (int inorder = 0; inorder <= !!entry->name_inorder; inorder++) {
@@ -759,7 +792,7 @@ static void asmgen_twiddle(SwsAArch64Context *s)
             switch (entry->params.kind) {
             case SWS_TWIDDLE_COPY:  asmgen_row_copy(s, entry);     break;
             case SWS_TWIDDLE_SHIFT: asmgen_row_shift(s, entry);    break;
-            case SWS_TWIDDLE_TBL:   asmgen_shuffle(s, entry);      break;
+            case SWS_TWIDDLE_TBL:   asmgen_shuffle(s, entry, tbl_tail[entry->params.num_out]); break;
             case SWS_TWIDDLE_LDST:  asmgen_shuffle_ldst(s, entry); break;
             default: av_assert0(0);
             }
