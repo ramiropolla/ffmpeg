@@ -186,10 +186,11 @@ static void shuffle_store_partial(SwsAArch64Context *s, RasmOp ptr, RasmOp v,
 
 /**
  * The input and output vector registers are loaded and stored with ldp/ldr
- * (stp/str), with offsets from the same base, followed by a single add to
- * the pointer.
+ * (stp/str), and the pointers are incremented either with post-increment
+ * on each load/store (`inorder`), or with offsets from the same base
+ * followed by a single add.
  */
-static void shuffle_load(SwsAArch64Context *s, RasmOp ptr,
+static void shuffle_load(SwsAArch64Context *s, bool inorder, RasmOp ptr,
                          const RasmOp *v, int n, int bytes)
 {
     RasmContext *r = s->rctx;
@@ -198,32 +199,54 @@ static void shuffle_load(SwsAArch64Context *s, RasmOp ptr,
     const int last_size = rem ? rem : 16;
     const RasmOp vlast = a64op_make_vec(a64op_vec_n(v[n - 1]), 0, last_size);
 
-    for (int i = 0; i < n; i += 2) {
-        if (i + 1 < n && (i + 2 < n || last_size == 16)) {
-            i_ldp(r, v_q(v[i]), v_q(v[i + 1]), a64op_off(ptr, 16 * i));
-        } else if (i + 1 < n) {
-            i_ldr(r, v_q(v[i]), a64op_off(ptr, 16 * i));
-            i_ldr(r, vlast, a64op_off(ptr, 16 * (i + 1)));
-        } else {
-            i_ldr(r, vlast, a64op_off(ptr, 16 * i));
+    if (inorder) {
+        for (int i = 0; i < n; i += 2) {
+            const int left = bytes - 16 * i; /* remaining pointer increment */
+            if (i + 1 < n && (i + 2 < n || last_size == 16)) {
+                /* ldp post-index immediates must be multiples of 16 */
+                i_ldp(r, v_q(v[i]), v_q(v[i + 1]), a64op_post(ptr, 32));
+            } else if (i + 1 < n) {
+                i_ldr(r, v_q(v[i]), a64op_post(ptr, 16));
+                i_ldr(r, vlast, a64op_post(ptr, left - 16));
+            } else {
+                i_ldr(r, vlast, a64op_post(ptr, left));
+            }
         }
+    } else {
+        for (int i = 0; i < n; i += 2) {
+            if (i + 1 < n && (i + 2 < n || last_size == 16)) {
+                i_ldp(r, v_q(v[i]), v_q(v[i + 1]), a64op_off(ptr, 16 * i));
+            } else if (i + 1 < n) {
+                i_ldr(r, v_q(v[i]), a64op_off(ptr, 16 * i));
+                i_ldr(r, vlast, a64op_off(ptr, 16 * (i + 1)));
+            } else {
+                i_ldr(r, vlast, a64op_off(ptr, 16 * i));
+            }
+        }
+        i_add(r, ptr, ptr, IMM(bytes));
     }
-    i_add(r, ptr, ptr, IMM(bytes));
 }
 
 /**
  * Store one or two whole vector registers at `offset` from the block start
  * (see shuffle_load()).
  */
-static void shuffle_store(SwsAArch64Context *s, RasmOp ptr,
+static void shuffle_store(SwsAArch64Context *s, bool inorder, RasmOp ptr,
                           const RasmOp *v, int n, int offset)
 {
     RasmContext *r = s->rctx;
 
-    if (n == 2)
-        i_stp(r, v_q(v[0]), v_q(v[1]), a64op_off(ptr, offset));
-    else
-        i_str(r, v_q(v[0]), a64op_off(ptr, offset));
+    if (inorder) {
+        if (n == 2)
+            i_stp(r, v_q(v[0]), v_q(v[1]), a64op_post(ptr, 32));
+        else
+            i_str(r, v_q(v[0]), a64op_post(ptr, 16));
+    } else {
+        if (n == 2)
+            i_stp(r, v_q(v[0]), v_q(v[1]), a64op_off(ptr, offset));
+        else
+            i_str(r, v_q(v[0]), a64op_off(ptr, offset));
+    }
 }
 
 static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry)
@@ -315,7 +338,7 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
     for (int b = 0; b < 2; b++) {
         rasm_set_current_node(r, block_nodes[b]);
 
-        shuffle_load(s, s->in[0], vin, l.num_in, l.in_bytes);
+        shuffle_load(s, false, s->in[0], vin, l.num_in, l.in_bytes);
         CMTF("read %d bytes", l.in_bytes);
 
         /* Compute vout[j] */
@@ -340,7 +363,7 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
 #define SHUFFLE_STORE(ptr, k, n) do {                                                         \
             const int num_full = FFMIN(n, full - (k));                                        \
             if (num_full)                                                                     \
-                shuffle_store(s, ptr, &vout[k], num_full, 16 * (k));                          \
+                shuffle_store(s, false, ptr, &vout[k], num_full, 16 * (k));                   \
             if (num_full < (n)) {                                                             \
                 i_add(r, ptr, ptr, IMM(16 * full));                                           \
                 shuffle_store_partial(s, ptr, vout[full], vin[0], l.out_bytes & 15);          \
@@ -364,6 +387,125 @@ static void asmgen_shuffle(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *e
         if (!(l.out_bytes & 15))
             i_add(r, s->out[0], s->out[0], IMM(l.out_bytes));
         CMTF("write %d bytes", l.out_bytes);
+    }
+}
+
+/*********************************************************************/
+/* SWS_TWIDDLE_LDST: packed shuffle with ldN/stN (see shuffle_ldst()) */
+
+static void shuffle_ldst_insn(SwsAArch64Context *s, bool load, const RasmOp *v,
+                              int n, RasmOp ptr)
+{
+    static const int ld[4] = { AARCH64_INSN_LD1, AARCH64_INSN_LD2, AARCH64_INSN_LD3, AARCH64_INSN_LD4 };
+    static const int st[4] = { AARCH64_INSN_ST1, AARCH64_INSN_ST2, AARCH64_INSN_ST3, AARCH64_INSN_ST4 };
+    RasmContext *r = s->rctx;
+    av_assert0(n >= 1 && n <= 4);
+    rasm_add_insn(r, load ? ld[n - 1] : st[n - 1], veclist_n(v, n),
+                  a64op_post(ptr, 16 * n), OPN, OPN);
+}
+
+static void asmgen_shuffle_ldst(SwsAArch64Context *s, const SwsAArch64TwiddleEntry *entry)
+{
+    const SwsAArch64TwiddleParams *p = &entry->params;
+    const SwsAArch64ShuffleLdSt *ldst = &p->ldst;
+    RasmContext *r = s->rctx;
+
+    const int size   = ff_sws_pixel_type_size(p->type);
+    const int ni     = ldst->num_in;
+    const int no     = ldst->num_out;
+    const int offset = shuffle_ldst_offset(ldst);
+    const int count  = shuffle_ldst_count(ldst);
+    const int nout   = p->num_out;
+
+    /**
+     * Each ldN/stN pair uses a range of consecutive vector registers, with
+     * output element k at register base + k, and input element j at
+     * register base + j + offset. The ranges are placed in v0-v7 and
+     * v16-v31, so that d8-d15 never need to be saved.
+     */
+    const int lo   = FFMIN(0, offset);
+    const int hi   = FFMAX(no, ni + offset);
+    const int span = hi - lo;
+    RasmOp vin[8][4];
+    RasmOp vout[8][4];
+    int next = 0;
+    av_assert0(count <= 8);
+    for (int c = 0; c < count; c++) {
+        if (next < 16 && next + span > 8)
+            next = 16;
+        av_assert0(next + span <= 32);
+        const int base = next - lo;
+        for (int j = 0; j < ni; j++)
+            vin[c][j] = a64op_make_vec(base + j + offset, 16 / size, size);
+        for (int k = 0; k < no; k++)
+            vout[c][k] = a64op_make_vec(base + k, 16 / size, size);
+        next += span;
+    }
+
+    rasm_func_begin(r, entry->name, true, false);
+    asmgen_process_frame(s, SWS_COMP_ELEMS(1), SWS_COMP_ELEMS(nout));
+
+    s->extra_regs_count = 0;
+    asmgen_row_process(s, nout, 16 * ni * count, 16 * no * count);
+
+    /**
+     * Set the cleared output elements, which are never loaded into, once
+     * per call. Both 16-byte halves of the clear values in priv (after the
+     * row header) hold the clear value (or zero)
+     * in every element, so that two registers can be loaded at once with
+     * ldp.
+     */
+    rasm_set_current_node(r, s->setup);
+    RasmOp vclr[32];
+    int num_clr = 0;
+    for (int c = 0; c < count; c++) {
+        for (int k = 0; k < no; k++) {
+            if (ldst->src[k] < 0)
+                vclr[num_clr++] = vout[c][k];
+        }
+    }
+    for (int i = 0; i < num_clr; i++) {
+        if (i + 1 < num_clr) {
+            i_ldp(r, a64op_scalar(vclr[i], 16), a64op_scalar(vclr[i + 1], 16),
+                  a64op_off(s->impl, ROW_HEADER_SIZE));     CMTF("vclr[%d..%d] = priv[0..1];", i, i + 1);
+            i++;
+        } else {
+            i_ldr(r, a64op_scalar(vclr[i], 16), a64op_off(s->impl, ROW_HEADER_SIZE));
+            CMTF("vclr[%d] = priv[0];", i);
+        }
+    }
+
+    /**
+     * Shuffle one block. Pixels with a single element are loaded and
+     * stored with ldp/stp instead of ld1/st1, scheduled for in-order cores,
+     * which are the only ones that use this variant.
+     */
+    RasmNode *const block_nodes[2] = { s->loop, s->loop_small };
+    for (int b = 0; b < 2; b++) {
+        rasm_set_current_node(r, block_nodes[b]);
+        if (ni == 1) {
+            RasmOp v[8];
+            for (int c = 0; c < count; c++)
+                v[c] = vin[c][0];
+            shuffle_load(s, true, s->in[0], v, count, 16 * count);
+        } else {
+            for (int c = 0; c < count; c++)
+                shuffle_ldst_insn(s, true, vin[c], ni, s->in[0]);
+        }
+        CMTF("read %d bytes", 16 * ni * count);
+        for (int o = 0; o < nout; o++) {
+            if (no == 1) {
+                RasmOp v[8];
+                for (int c = 0; c < count; c++)
+                    v[c] = vout[c][0];
+                for (int c = 0; c < count; c += 2)
+                    shuffle_store(s, true, s->out[o], &v[c], FFMIN(2, count - c), 16 * c);
+            } else {
+                for (int c = 0; c < count; c++)
+                    shuffle_ldst_insn(s, false, vout[c], no, s->out[o]);
+            }
+        }
+        CMTF("write %d bytes", 16 * no * count);
     }
 }
 
@@ -414,8 +556,9 @@ static void asmgen_twiddle(SwsAArch64Context *s)
 {
     for (const SwsAArch64TwiddleEntry *entry = twiddle_entries; entry->name; entry++) {
         switch (entry->params.kind) {
-        case SWS_TWIDDLE_COPY: asmgen_row_copy(s, entry); break;
-        case SWS_TWIDDLE_TBL:  asmgen_shuffle(s, entry);  break;
+        case SWS_TWIDDLE_COPY: asmgen_row_copy(s, entry);     break;
+        case SWS_TWIDDLE_TBL:  asmgen_shuffle(s, entry);      break;
+        case SWS_TWIDDLE_LDST: asmgen_shuffle_ldst(s, entry); break;
         default: av_assert0(0);
         }
         if (s->rctx->error)

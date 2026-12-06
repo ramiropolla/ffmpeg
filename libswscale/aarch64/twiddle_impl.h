@@ -53,7 +53,20 @@ typedef enum SwsAArch64TwiddleKind {
     SWS_TWIDDLE_NONE = 0,
     SWS_TWIDDLE_COPY,   /* copy to num_out outputs (several outputs only) */
     SWS_TWIDDLE_TBL,    /* packed shuffle with tbl */
+    SWS_TWIDDLE_LDST,   /* packed shuffle with ldN/stN (in-order cores only) */
 } SwsAArch64TwiddleKind;
+
+/**
+ * Parameters for the structured load/store variant of SWS_UOP_RW_SHUFFLE
+ * (see shuffle_ldst() in twiddle_conv.c). Each pixel consists of elements
+ * of the size of SwsAArch64TwiddleParams.type, which are deinterleaved with
+ * ldN, and interleaved back with stN.
+ */
+typedef struct SwsAArch64ShuffleLdSt {
+    uint8_t num_in;     /* elements per input pixel (0 if unused) */
+    uint8_t num_out;    /* elements per output pixel */
+    int8_t  src[4];     /* input element of each output element, or -1 */
+} SwsAArch64ShuffleLdSt;
 
 /**
  * Parameters of a twiddle kernel. Kernels are looked up by comparing the
@@ -63,10 +76,12 @@ typedef enum SwsAArch64TwiddleKind {
 typedef struct SwsAArch64TwiddleParams {
     uint8_t kind;           /* SwsAArch64TwiddleKind */
     uint8_t num_out;        /* outputs written with the same data */
+    uint8_t type;           /* LDST: element type (SwsPixelType) */
     uint8_t clear;          /* TBL: whether any clear value is nonzero */
     uint8_t read_size;      /* TBL: input bytes per group */
     uint8_t write_size;     /* TBL: output bytes per group */
     uint8_t lane_bytes;     /* TBL: bytes per iteration in lane mode, or 0 */
+    SwsAArch64ShuffleLdSt ldst; /* LDST */
 } SwsAArch64TwiddleParams;
 
 /**
@@ -264,6 +279,28 @@ static inline int shuffle_layout(int read_size, int write_size, int bytes,
         if (!shuffle_tables(read_size, write_size, clr_tbl, l))
             return 0;
     return -1;
+}
+
+/**
+ * Register offset between the input and output elements of a structured
+ * load/store shuffle: output element k is stored from the vector register
+ * that input element k - offset was loaded into. shuffle_ldst() only
+ * accepts shuffles with a single offset, and with cleared output elements
+ * in registers that are never loaded into.
+ */
+static inline int shuffle_ldst_offset(const SwsAArch64ShuffleLdSt *ldst)
+{
+    for (int k = 0; k < ldst->num_out; k++)
+        if (ldst->src[k] >= 0)
+            return k - ldst->src[k];
+    return 0;
+}
+
+/* Number of ldN/stN pairs per iteration of a structured load/store shuffle. */
+static inline int shuffle_ldst_count(const SwsAArch64ShuffleLdSt *ldst)
+{
+    const int n = ldst->num_in > ldst->num_out ? ldst->num_in : ldst->num_out;
+    return SHUFFLE_MAX_BYTES / (16 * n);
 }
 
 #endif /* SWSCALE_AARCH64_TWIDDLE_IMPL_H */

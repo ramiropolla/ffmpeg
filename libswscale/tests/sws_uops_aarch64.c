@@ -266,6 +266,9 @@ static int collect_twiddle(SwsContext *ctx, const SwsOpList *ops, struct EnumPri
         if (plan->kind == PLANE_SHUFFLE) {
             twiddle_params_tbl(&plan->shuffle, plan->num_out, &params);
             ret = aarch64_collect_twiddle(&params, s);
+            /* Structured variant (used on in-order cores) */
+            if (ret >= 0 && twiddle_params_ldst(&plan->shuffle, plan->num_out, &params))
+                ret = aarch64_collect_twiddle(&params, s);
         } else if (twiddle_params_row(plan, &params)) {
             ret = aarch64_collect_twiddle(&params, s);
         }
@@ -545,6 +548,7 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     static const char *const kinds[] = {
         [SWS_TWIDDLE_COPY ] = "SWS_TWIDDLE_COPY",
         [SWS_TWIDDLE_TBL  ] = "SWS_TWIDDLE_TBL",
+        [SWS_TWIDDLE_LDST ] = "SWS_TWIDDLE_LDST",
     };
 
     char func_name[64];
@@ -558,6 +562,12 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
         if (p->lane_bytes)
             av_strlcatf(func_name, sizeof(func_name), "_lane%u", p->lane_bytes);
         break;
+    case SWS_TWIDDLE_LDST:
+        snprintf(func_name, sizeof(func_name), "ff_sws_twiddle_ld%u_st%u_%s_",
+                 p->ldst.num_in, p->ldst.num_out, pixel_type_names[p->type]);
+        for (int k = 0; k < p->ldst.num_out; k++)
+            av_strlcatf(func_name, sizeof(func_name), "%x", p->ldst.src[k] & 0xf);
+        break;
     }
     if (p->num_out > 1)
         av_strlcatf(func_name, sizeof(func_name), "_x%u", p->num_out);
@@ -570,6 +580,11 @@ static void serialize_twiddle(AVBPrint *bp, const SwsAArch64TwiddleParams *p)
     case SWS_TWIDDLE_TBL:
         av_bprintf(bp, ", .clear = %u, .read_size = %u, .write_size = %u, .lane_bytes = %u",
                    p->clear, p->read_size, p->write_size, p->lane_bytes);
+        break;
+    case SWS_TWIDDLE_LDST:
+        av_bprintf(bp, ", .type = %s, .ldst = { .num_in = %u, .num_out = %u, .src = {%d, %d, %d, %d} }",
+                   pixel_types[p->type], p->ldst.num_in, p->ldst.num_out,
+                   p->ldst.src[0], p->ldst.src[1], p->ldst.src[2], p->ldst.src[3]);
         break;
     }
     av_bprintf(bp, " })");

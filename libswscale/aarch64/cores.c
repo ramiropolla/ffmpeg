@@ -41,7 +41,13 @@
 #endif
 
 #include "libavutil/attributes.h"
+#include "libavutil/cpu.h"
+#include "libavutil/error.h"
+#include "libavutil/macros.h"
+#include "libavutil/mem.h"
 #include "libavutil/thread.h"
+
+#include "../ops_dispatch.h"
 
 #define MAX_CPUS 64
 
@@ -279,4 +285,59 @@ SwsAArch64CoreMode ff_sws_aarch64_compile_mode(void)
 #else
     return c->mode;
 #endif
+}
+
+/*********************************************************************/
+typedef struct DynPriv {
+    SwsAArch64Cores cores;
+    SwsCompiledOp   comp[2]; /* for out-of-order and in-order cores */
+} DynPriv;
+
+/**
+ * Run the variant for the kind of the current core. A thread that is
+ * migrated during the call keeps running the variant it started with,
+ * which only affects the speed.
+ */
+static void compiled_dyn(const SwsOpExec *exec, const void *priv,
+                         int bx_start, int y_start, int bx_end, int y_end)
+{
+    const DynPriv *p = priv;
+    const SwsCompiledOp *comp = &p->comp[ff_sws_aarch64_on_inorder_core(&p->cores)];
+    comp->func(exec, comp->priv, bx_start, y_start, bx_end, y_end);
+}
+
+static void compiled_dyn_free(void *priv)
+{
+    DynPriv *p = priv;
+    for (int i = 0; i < 2; i++)
+        ff_sws_compiled_op_unref(&p->comp[i]);
+    av_free(p);
+}
+
+int ff_sws_aarch64_compile_dyn(const SwsCompiledOp *ooo, const SwsCompiledOp *inorder,
+                               SwsCompiledOp *out)
+{
+    if (ooo->block_size != inorder->block_size)
+        return AVERROR(ENOTSUP);
+
+    DynPriv *p = av_mallocz(sizeof(*p));
+    if (!p)
+        return AVERROR(ENOMEM);
+    p->cores   = *ff_sws_aarch64_get_cores();
+    p->comp[0] = *ooo;
+    p->comp[1] = *inorder;
+
+    *out = (SwsCompiledOp) {
+        .func        = compiled_dyn,
+        .priv        = p,
+        .free        = compiled_dyn_free,
+        .slice_align = FFMAX(ooo->slice_align, inorder->slice_align),
+        .block_size  = ooo->block_size,
+        .cpu_flags   = AV_CPU_FLAG_NEON,
+    };
+    for (int i = 0; i < 4; i++) {
+        out->over_read[i]  = FFMAX(ooo->over_read[i],  inorder->over_read[i]);
+        out->over_write[i] = FFMAX(ooo->over_write[i], inorder->over_write[i]);
+    }
+    return 0;
 }
