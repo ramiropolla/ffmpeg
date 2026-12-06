@@ -1030,9 +1030,127 @@ static void linear_term(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
     }
 }
 
+/**
+ * Interleaved order for the f32 fmul+fadd path (SWS_UOP_LINEAR, used for
+ * SWS_BITEXACT). The first term of every row and vector bank is emitted
+ * as in linear_term(). Each of the following terms is then a product into
+ * a temp vector register (unless the coefficient is one), and an fadd of
+ * that product (or of the input) to the destination, taken round-robin
+ * across rows and vector banks. The products are issued ahead of their
+ * fadds, through a ring of all temp vector registers that don't hold a
+ * saved input row, so that neither the fmul nor the fadd results are
+ * needed right after they are issued. Each row still accumulates its terms
+ * in the same order, with the same roundings, so the results are the same
+ * as with linear_pass().
+ *
+ * The products are only issued after all first terms, since these
+ * overwrite the input rows (see asmgen_setup_linear()).
+ */
+typedef struct LinearAdd {
+    RasmOp dst, src, coeff;
+    bool mul;   /* add the product of src and coeff (in a temp) */
+    int tmp;    /* index of the temp in vtmp */
+    int i, src_j;
+    char cvh;
+} LinearAdd;
+
+static void linear_interleaved_fadd(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
+                                    SwsAArch64UOpRegs *regs)
+{
+    RasmContext *r = s->rctx;
+
+    /* Temp vector registers that don't hold a saved input row. */
+    RasmOp vtmp[12];
+    int num_tmp = 0;
+    for (int k = 0; k < 12; k++) {
+        bool used = false;
+        for (int i = 0; i < 4; i++) {
+            used |= a64op_vec_n(regs->sl[i]) == a64op_vec_n(regs->vt[k]);
+            used |= a64op_vec_n(regs->sh[i]) == a64op_vec_n(regs->vt[k]);
+        }
+        if (!used)
+            vtmp[num_tmp++] = regs->vt[k];
+    }
+    av_assert0(num_tmp >= 4); /* temp vectors 8-11 are always free */
+
+    /* First terms. */
+    LOOP_MASK(p, i) {
+        linear_term(s, p, regs, false, i, 0);
+        if (s->use_vh)
+            linear_term(s, p, regs, true, i, 0);
+    }
+
+    /* Following terms, in the interleaved order. */
+    LinearAdd add[4 * 4 * 2];
+    int num_add = 0;
+    int num_mul = 0;
+    for (int t = 1; t < 5; t++) {
+        LOOP_MASK(p, i) {
+            for (int vh = 0; vh <= s->use_vh; vh++) {
+                int n = 0;
+                for (int j = 0; j < 5; j++) {
+                    const int src_j = j ? j - 1 : 4;
+                    if (p->par.lin.zero & SWS_MASK(i, src_j))
+                        continue;
+                    if (n++ != t)
+                        continue;
+                    av_assert0(j); /* the offset is always the first term */
+                    const bool mul = !(p->par.lin.one & SWS_MASK(i, src_j));
+                    add[num_add++] = (LinearAdd) {
+                        .dst   = vh ? regs->dh[i] : regs->dl[i],
+                        .src   = vh ? regs->sh[src_j] : regs->sl[src_j],
+                        .coeff = regs->linear_vcoeff[i][j],
+                        .mul   = mul,
+                        .tmp   = mul ? num_mul++ % num_tmp : -1,
+                        .i     = i,
+                        .src_j = src_j,
+                        .cvh   = vh ? 'h' : 'l',
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * Issue each product as soon as its temp is free, i.e. once the fadd
+     * of the product that used it before has been issued.
+     */
+    int next_mul = 0;   /* next add whose product has not been issued */
+    int num_done = 0;   /* number of products consumed by issued fadds */
+    int num_issued = 0; /* number of products issued */
+    for (int k = 0; k < num_add; k++) {
+        for (; next_mul < num_add; next_mul++) {
+            if (!add[next_mul].mul)
+                continue;
+            if (num_issued >= num_done + num_tmp)
+                break;
+            const RasmOp vt = vtmp[add[next_mul].tmp];
+            i_fmul(r, vt, add[next_mul].src, add[next_mul].coeff);
+            CMTF("vtmp[%d] = vsrc%c[%u] * vcoeff[%u][%u];", add[next_mul].tmp,
+                 add[next_mul].cvh, add[next_mul].src_j, add[next_mul].i, add[next_mul].src_j);
+            num_issued++;
+        }
+        if (add[k].mul) {
+            i_fadd(r, add[k].dst, add[k].dst, vtmp[add[k].tmp]);
+            CMTF("v%c[%u] += vtmp[%d];", add[k].cvh, add[k].i, add[k].tmp);
+            num_done++;
+        } else {
+            i_fadd(r, add[k].dst, add[k].dst, add[k].src);
+            CMTF("v%c[%u] += vsrc%c[%u];", add[k].cvh, add[k].i, add[k].cvh, add[k].src_j);
+        }
+    }
+}
+
 static void asmgen_uop_linear(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
                               SwsAArch64UOpRegs *regs)
 {
+    if (linear_interleaved(p, s->inorder) &&
+        p->type == SWS_PIXEL_F32 && p->uop == SWS_UOP_LINEAR) {
+        linear_interleaved_fadd(s, p, regs);
+        return;
+    }
+
     if (linear_interleaved(p, s->inorder)) {
         /**
          * Emit the terms round-robin across rows and vector banks, so that
