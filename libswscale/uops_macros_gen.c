@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -362,6 +363,22 @@ static int enum_subset(SwsContext *ctx, struct EnumPriv *threads)
 #undef REGISTER
 }
 
+/* Exhaustively enumerate all possible conversion paths */
+static int enum_exhaustive(SwsContext *ctx, struct EnumPriv *threads)
+{
+    SwsEnumFlags flags = ENUM_SCALE_ALL | ENUM_COLOR_ALL | ENUM_ROUNDING |
+                         ENUM_DITHER    | ENUM_LUT3D;
+
+    int ret = ff_sws_enum_op_lists(ctx, threads, NULL, NULL, flags, register_all_uops);
+    if (ret < 0)
+        return ret;
+
+    /* Exception: Scaler variants only affect the scaling ops themselves */
+    return ff_sws_enum_op_lists(ctx, threads, NULL, NULL,
+                                ENUM_SCALE_ALL | ENUM_SCALER,
+                                register_all_uops);
+}
+
 /**
  * Collect all unique SwsUOps used by `backend` into a newly allocated tree.
  *
@@ -371,7 +388,8 @@ static int enum_subset(SwsContext *ctx, struct EnumPriv *threads)
  * Returns 0 or a negative error code. On success, the tree is returned via
  * `root`, and must be freed with free_uops() by the caller.
  */
-static int collect_uops(struct AVTreeNode **root, const Backend *backend)
+static int collect_uops(struct AVTreeNode **root, const Backend *backend,
+                        bool exhaustive)
 {
     int ret;
 
@@ -408,7 +426,8 @@ static int collect_uops(struct AVTreeNode **root, const Backend *backend)
     ctx->scaler  = SWS_SCALE_BILINEAR; /* cheaper to generate filter kernels */
     ctx->threads = nb_threads;
 
-    ret = enum_subset(ctx, threads);
+    ret = exhaustive ? enum_exhaustive(ctx, threads)
+                     : enum_subset(ctx, threads);
     if (ret < 0)
         goto fail;
 
@@ -549,7 +568,8 @@ static int usage(void)
 {
     fprintf(stderr, "Usage: uops_macros_gen [-backend BACKEND] [-nasm FILE]\n"
                     "Writes C macros to stdout, and optionally NASM macros to FILE\n"
-                    "BACKEND is one of: c (default), x86\n");
+                    "BACKEND is one of: c (default), x86\n"
+                    "Set EXHAUSTIVE=1 to enumerate every combination of options (slow)\n");
     return 1;
 }
 
@@ -575,8 +595,11 @@ int main(int argc, char **argv)
         }
     }
 
+    const char *env = getenv("EXHAUSTIVE");
+    const bool exhaustive = env && atoi(env) != 0;
+
     struct AVTreeNode *root = NULL;
-    int ret = collect_uops(&root, backend);
+    int ret = collect_uops(&root, backend, exhaustive);
     if (ret < 0)
         return ret;
 
