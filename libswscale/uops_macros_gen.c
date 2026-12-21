@@ -311,10 +311,62 @@ static int merge_uop(void *opaque, void *key)
 }
 
 /**
+ * Representative subset of all pixel formats; this includes every
+ * 4:4:4 planar format of every element type and endianness.
+ */
+static const enum AVPixelFormat planar[] = {
+    AV_PIX_FMT_GRAY8,       AV_PIX_FMT_GRAY10LE,    AV_PIX_FMT_GRAY16LE,
+    AV_PIX_FMT_GRAY16BE,    AV_PIX_FMT_GRAYF32LE,   AV_PIX_FMT_GRAYF32BE,
+    AV_PIX_FMT_GBRP,        AV_PIX_FMT_GBRP10LE,    AV_PIX_FMT_GBRP16LE,
+    AV_PIX_FMT_GBRP16BE,    AV_PIX_FMT_GBRPF32LE,   AV_PIX_FMT_GBRPF32BE,
+    AV_PIX_FMT_GBRAP,       AV_PIX_FMT_GBRAP16LE,   AV_PIX_FMT_GBRAPF32LE,
+    AV_PIX_FMT_YUV444P,     AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_YUV444P16LE,
+    AV_PIX_FMT_YUV444P16BE, AV_PIX_FMT_YUVA444P,    AV_PIX_FMT_YUVA444P16LE,
+    AV_PIX_FMT_NONE
+};
+
+/* Enumerate a representative subset of all possible conversion paths */
+static int enum_subset(SwsContext *ctx, struct EnumPriv *threads)
+{
+#define REGISTER(SRC, DST, FLAGS)                                               \
+    do {                                                                        \
+        int ret = ff_sws_enum_op_lists(ctx, threads, SRC, DST, FLAGS,           \
+                                       register_all_uops);                      \
+        if (ret < 0)                                                            \
+            return ret;                                                         \
+    } while (0)
+
+    /**
+     * All direct unscaled format conversions. We (separately) enumerate the
+     * possible color ranges/spaces, as some of these collapse into shifts.
+     */
+    REGISTER(  NULL,   NULL, ENUM_COLOR_RANGE | ENUM_ROUNDING);
+    REGISTER(  NULL,   NULL, ENUM_COLOR_SPACE);
+
+    /**
+     * All scaling + matrix configurations. The exact choice of scaler doesn't
+     * affect the generated uops, so long as we hit all special/fast paths.
+     */
+    REGISTER(  NULL,   NULL, ENUM_SCALE_VERT | ENUM_COLOR_SPACE);
+    REGISTER(  NULL, planar, ENUM_SCALE_HORZ | ENUM_SCALER);
+
+    /**
+     * All colorspace conversion chains; limited to the representative formats
+     * only. This results in the same op list since color processing only
+     * depends on the bit depth; not the exact layout.
+     */
+    REGISTER(planar, planar, ENUM_COLOR_ALL);
+    REGISTER(planar, planar, ENUM_LUT3D);
+
+    return 0;
+#undef REGISTER
+}
+
+/**
  * Collect all unique SwsUOps used by `backend` into a newly allocated tree.
  *
- * This function can be quite slow as it iterates over every possible
- * combination of pixel formats and flags.
+ * This function can be quite slow as it iterates over many combinations of
+ * pixel formats and options.
  *
  * Returns 0 or a negative error code. On success, the tree is returned via
  * `root`, and must be freed with free_uops() by the caller.
@@ -356,10 +408,7 @@ static int collect_uops(struct AVTreeNode **root, const Backend *backend)
     ctx->scaler  = SWS_SCALE_BILINEAR; /* cheaper to generate filter kernels */
     ctx->threads = nb_threads;
 
-    /* Register all unique uops over every relevant combination of flags */
-    ret = ff_sws_enum_op_lists(ctx, threads, NULL, NULL,
-                               ENUM_SCALE_ALL | ENUM_ROUNDING |
-                               ENUM_LUT3D, register_all_uops);
+    ret = enum_subset(ctx, threads);
     if (ret < 0)
         goto fail;
 
