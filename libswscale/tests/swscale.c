@@ -60,8 +60,10 @@ enum {
 };
 
 struct options {
-    enum AVPixelFormat src_fmt;
-    enum AVPixelFormat dst_fmt;
+    enum AVPixelFormat src_fmts[AV_PIX_FMT_NB];
+    enum AVPixelFormat dst_fmts[AV_PIX_FMT_NB];
+    int nb_src_fmts;
+    int nb_dst_fmts;
     double prob;
     int w, h;
     int dst_w;
@@ -883,6 +885,18 @@ static inline int fmt_disabled(const struct options *opts, enum AVPixelFormat fm
            (scaler_sub < 0 && fmt_is_subsampled(fmt));
 }
 
+static inline int fmt_selected(const enum AVPixelFormat *fmts, int nb_fmts,
+                               enum AVPixelFormat fmt)
+{
+    if (nb_fmts < 0)
+        return 1;
+    for (int i = 0; i < nb_fmts; i++) {
+        if (fmts[i] == fmt)
+            return 1;
+    }
+    return 0;
+}
+
 static inline int test_formats(const struct options *opts,
                                enum AVPixelFormat src, enum AVPixelFormat dst)
 {
@@ -913,23 +927,23 @@ static int run_self_tests(const struct options *opts)
     const int dst_w_values[] = { opts->w, opts->w - opts->w / 3, opts->w + opts->w / 3 };
     const int dst_h_values[] = { opts->h, opts->h - opts->h / 3, opts->h + opts->h / 3 };
 
-    enum AVPixelFormat src_fmt, dst_fmt,
-                       src_fmt_min = 0,
-                       dst_fmt_min = 0,
-                       src_fmt_max = AV_PIX_FMT_NB - 1,
-                       dst_fmt_max = AV_PIX_FMT_NB - 1;
+    enum AVPixelFormat all_fmts[AV_PIX_FMT_NB];
+    for (int i = 0; i < AV_PIX_FMT_NB; i++)
+        all_fmts[i] = i;
+
+    const enum AVPixelFormat *src_fmts = (opts->nb_src_fmts < 0) ? all_fmts : opts->src_fmts;
+    const enum AVPixelFormat *dst_fmts = (opts->nb_dst_fmts < 0) ? all_fmts : opts->dst_fmts;
+    const int nb_src_fmts = (opts->nb_src_fmts < 0) ? AV_PIX_FMT_NB : opts->nb_src_fmts;
+    const int nb_dst_fmts = (opts->nb_dst_fmts < 0) ? AV_PIX_FMT_NB : opts->nb_dst_fmts;
 
     int ret = 0;
 
-    if (opts->src_fmt != AV_PIX_FMT_NONE)
-        src_fmt_min = src_fmt_max = opts->src_fmt;
-    if (opts->dst_fmt != AV_PIX_FMT_NONE)
-        dst_fmt_min = dst_fmt_max = opts->dst_fmt;
-
-    for (src_fmt = src_fmt_min; src_fmt <= src_fmt_max; src_fmt++) {
+    for (int si = 0; si < nb_src_fmts; si++) {
+        const enum AVPixelFormat src_fmt = src_fmts[si];
         if (fmt_disabled(opts, src_fmt))
             continue;
-        for (dst_fmt = dst_fmt_min; dst_fmt <= dst_fmt_max; dst_fmt++) {
+        for (int di = 0; di < nb_dst_fmts; di++) {
+            const enum AVPixelFormat dst_fmt = dst_fmts[di];
             if (fmt_disabled(opts, dst_fmt))
                 continue;
             if (!test_formats(opts, src_fmt, dst_fmt))
@@ -1042,8 +1056,8 @@ static int run_file_tests(const struct options *opts)
             goto error;
         }
 
-        if (opts->src_fmt != AV_PIX_FMT_NONE && src_fmt != opts->src_fmt ||
-            opts->dst_fmt != AV_PIX_FMT_NONE && dst_fmt != opts->dst_fmt)
+        if (!fmt_selected(opts->src_fmts, opts->nb_src_fmts, src_fmt) ||
+            !fmt_selected(opts->dst_fmts, opts->nb_dst_fmts, dst_fmt))
             continue;
 
         const struct test_case test = {
@@ -1212,6 +1226,39 @@ static int parse_implementation(const char *str)
     return -1;
 }
 
+static int parse_fmt_list(const char *str, enum AVPixelFormat *fmts, int *nb_fmts)
+{
+    char *buf = av_strdup(str);
+    if (!buf)
+        return AVERROR(ENOMEM);
+
+    *nb_fmts = 0;
+
+    char *saveptr = NULL;
+    char *tok = av_strtok(buf, ",", &saveptr);
+    int ret = 0;
+    while (tok) {
+        const enum AVPixelFormat fmt = av_get_pix_fmt(tok);
+        if (fmt == AV_PIX_FMT_NONE) {
+            fprintf(stderr, "invalid pixel format %s\n", tok);
+            ret = AVERROR(EINVAL);
+            goto end;
+        }
+        if (!fmt_selected(fmts, *nb_fmts, fmt))
+            fmts[(*nb_fmts)++] = fmt;
+        tok = av_strtok(NULL, ",", &saveptr);
+    }
+
+    if (!*nb_fmts) {
+        fprintf(stderr, "empty pixel format list '%s'\n", str);
+        ret = AVERROR(EINVAL);
+    }
+
+end:
+    av_free(buf);
+    return ret;
+}
+
 static int parse_options(int argc, char **argv, struct options *opts, FILE **fp)
 {
     SwsContext *dummy = sws_alloc_context();
@@ -1229,10 +1276,10 @@ static int parse_options(int argc, char **argv, struct options *opts, FILE **fp)
                     "   -p <number between 0.0 and 1.0>\n"
                     "       The proportion of tests or comparisons to perform.\n"
                     "       It is often convenient to perform a random subset\n"
-                    "   -dst <pixfmt>\n"
-                    "       Only test the specified destination pixel format\n"
-                    "   -src <pixfmt>\n"
-                    "       Only test the specified source pixel format\n"
+                    "   -dst <pixfmt>[,<pixfmt>...]\n"
+                    "       Only test the specified destination pixel formats\n"
+                    "   -src <pixfmt>[,<pixfmt>...]\n"
+                    "       Only test the specified source pixel formats\n"
                     "   -s <size>[:<size>]\n"
                     "       Set frame size (WxH or abbreviation)\n"
                     "       Optionally set destination frame size (after a ':' separator character).\n"
@@ -1296,19 +1343,13 @@ static int parse_options(int argc, char **argv, struct options *opts, FILE **fp)
             }
             av_force_cpu_flags(flags);
         } else if (!strcmp(argv[i], "-src")) {
-            opts->src_fmt = av_get_pix_fmt(argv[i + 1]);
-            if (opts->src_fmt == AV_PIX_FMT_NONE) {
-                fprintf(stderr, "invalid pixel format %s\n", argv[i + 1]);
-                ret = AVERROR(EINVAL);
+            ret = parse_fmt_list(argv[i + 1], opts->src_fmts, &opts->nb_src_fmts);
+            if (ret < 0)
                 goto end;
-            }
         } else if (!strcmp(argv[i], "-dst")) {
-            opts->dst_fmt = av_get_pix_fmt(argv[i + 1]);
-            if (opts->dst_fmt == AV_PIX_FMT_NONE) {
-                fprintf(stderr, "invalid pixel format %s\n", argv[i + 1]);
-                ret = AVERROR(EINVAL);
+            ret = parse_fmt_list(argv[i + 1], opts->dst_fmts, &opts->nb_dst_fmts);
+            if (ret < 0)
                 goto end;
-            }
         } else if (!strcmp(argv[i], "-s")) {
             ret = parse_size(opts, argv[i + 1], &buf);
             if (ret < 0) {
@@ -1441,8 +1482,8 @@ end:
 int main(int argc, char **argv)
 {
     struct options opts = {
-        .src_fmt    = AV_PIX_FMT_NONE,
-        .dst_fmt    = AV_PIX_FMT_NONE,
+        .nb_src_fmts= -1,
+        .nb_dst_fmts= -1,
         .w          = -1,
         .h          = -1,
         .dst_w      = -1,
