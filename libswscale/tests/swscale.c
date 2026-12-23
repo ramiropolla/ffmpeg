@@ -922,81 +922,105 @@ static int push_test(const struct test_case *t, const struct options *opts)
     return run_test(&state.runners[0], t, opts);
 }
 
-static int run_self_tests(const struct options *opts)
+static int apply_src_fmt(const struct options *opts, struct test_case *t, int idx)
 {
-    const int dst_w_values[] = { opts->w, opts->w - opts->w / 3, opts->w + opts->w / 3 };
-    const int dst_h_values[] = { opts->h, opts->h - opts->h / 3, opts->h + opts->h / 3 };
+    if (opts->nb_src_fmts && idx >= opts->nb_src_fmts)
+        return 0;
+    t->src_fmt = opts->nb_src_fmts ? opts->src_fmts[idx] : idx;
+    return !fmt_disabled(opts, t->src_fmt);
+}
 
-    enum AVPixelFormat all_fmts[AV_PIX_FMT_NB];
-    for (int i = 0; i < AV_PIX_FMT_NB; i++)
-        all_fmts[i] = i;
+static int apply_dst_fmt(const struct options *opts, struct test_case *t, int idx)
+{
+    if (opts->nb_dst_fmts && idx >= opts->nb_dst_fmts)
+        return 0;
+    t->dst_fmt = opts->nb_dst_fmts ? opts->dst_fmts[idx] : idx;
+    return !fmt_disabled(opts, t->dst_fmt) &&
+           test_formats(opts, t->src_fmt, t->dst_fmt);
+}
 
-    const enum AVPixelFormat *src_fmts = opts->nb_src_fmts ? opts->src_fmts : all_fmts;
-    const enum AVPixelFormat *dst_fmts = opts->nb_dst_fmts ? opts->dst_fmts : all_fmts;
-    const int nb_src_fmts = opts->nb_src_fmts ? opts->nb_src_fmts : AV_PIX_FMT_NB;
-    const int nb_dst_fmts = opts->nb_dst_fmts ? opts->nb_dst_fmts : AV_PIX_FMT_NB;
+static int scaled_size(int size, int idx)
+{
+    const int sizes[] = { size, size - size / 3, size + size / 3 };
+    return sizes[idx];
+}
 
-    int ret = 0;
+static int fixed_size(const struct options *opts)
+{
+    return opts->dst_w >= 0 || opts->dst_h >= 0 || opts->scaler < 0;
+}
 
-    for (int si = 0; si < nb_src_fmts; si++) {
-        const enum AVPixelFormat src_fmt = src_fmts[si];
-        if (fmt_disabled(opts, src_fmt))
+static int apply_dst_h(const struct options *opts, struct test_case *t, int idx)
+{
+    if (idx && fixed_size(opts))
+        return 0;
+    t->dst_h = opts->dst_h >= 0 ? opts->dst_h : scaled_size(opts->h, idx);
+    return 1;
+}
+
+static int apply_dst_w(const struct options *opts, struct test_case *t, int idx)
+{
+    if (idx && fixed_size(opts))
+        return 0;
+    t->dst_w = opts->dst_w >= 0 ? opts->dst_w : scaled_size(opts->w, idx);
+    return 1;
+}
+
+static int apply_mode(const struct options *opts, struct test_case *t, int idx)
+{
+    if (idx && (opts->flags >= 0 || opts->scaler != SWS_SCALE_AUTO))
+        return 0;
+    t->mode = (struct mode) {
+        .flags      = opts->flags      >= 0 ? opts->flags      : flags[idx],
+        .dither     = opts->dither     >= 0 ? opts->dither     : SWS_DITHER_AUTO,
+        .scaler     = opts->scaler     >= 0 ? opts->scaler     : SWS_SCALE_AUTO,
+        .scaler_sub = opts->scaler_sub >= 0 ? opts->scaler_sub : SWS_SCALE_AUTO,
+    };
+    return 1;
+}
+
+static const struct test_axis {
+    int nb_values;
+    /* Applies value `idx` to `t`; returns 0 to skip it */
+    int (*apply)(const struct options *opts, struct test_case *t, int idx);
+} test_axes[] = {
+    { AV_PIX_FMT_NB,         apply_src_fmt },
+    { AV_PIX_FMT_NB,         apply_dst_fmt },
+    { 3,                     apply_dst_h   },
+    { 3,                     apply_dst_w   },
+    { FF_ARRAY_ELEMS(flags), apply_mode    },
+};
+
+static int push_self_test(const struct options *opts, const struct test_case *t)
+{
+    if (opts->scaler > SWS_SCALE_AUTO && opts->w == t->dst_w && opts->h == t->dst_h)
+        return 0;
+    if (ff_sfc64_get(&state.prng_state) > UINT64_MAX * opts->prob)
+        return 0;
+    return push_test(t, opts);
+}
+
+/* Push a test for every combination of values of test_axes[axis...] */
+static int run_axes(const struct options *opts, const struct test_case *t, int axis)
+{
+    if (axis == FF_ARRAY_ELEMS(test_axes))
+        return push_self_test(opts, t);
+
+    for (int i = 0; i < test_axes[axis].nb_values; i++) {
+        struct test_case tmp = *t;
+        if (!test_axes[axis].apply(opts, &tmp, i))
             continue;
-        for (int di = 0; di < nb_dst_fmts; di++) {
-            const enum AVPixelFormat dst_fmt = dst_fmts[di];
-            if (fmt_disabled(opts, dst_fmt))
-                continue;
-            if (!test_formats(opts, src_fmt, dst_fmt))
-                continue;
-            for (int h = 0; h < FF_ARRAY_ELEMS(dst_h_values); h++) {
-                for (int w = 0; w < FF_ARRAY_ELEMS(dst_w_values); w++) {
-                    for (int f = 0; f < FF_ARRAY_ELEMS(flags); f++) {
-                        struct mode mode = {
-                            .flags      = opts->flags      >= 0 ? opts->flags      : flags[f],
-                            .dither     = opts->dither     >= 0 ? opts->dither     : SWS_DITHER_AUTO,
-                            .scaler     = opts->scaler     >= 0 ? opts->scaler     : SWS_SCALE_AUTO,
-                            .scaler_sub = opts->scaler_sub >= 0 ? opts->scaler_sub : SWS_SCALE_AUTO,
-                        };
-                        int dst_w = (opts->dst_w >= 0) ? opts->dst_w : dst_w_values[w];
-                        int dst_h = (opts->dst_h >= 0) ? opts->dst_h : dst_h_values[h];
-
-                        if (opts->scaler > SWS_SCALE_AUTO && opts->w == dst_w && opts->h == dst_h)
-                            continue;
-
-                        if (ff_sfc64_get(&state.prng_state) <= UINT64_MAX * opts->prob) {
-                            const struct test_case test = {
-                                .src_fmt = src_fmt,
-                                .dst_fmt = dst_fmt,
-                                .dst_w   = dst_w,
-                                .dst_h   = dst_h,
-                                .mode    = mode,
-                            };
-
-                            ret = push_test(&test, opts);
-                            if (ret < 0)
-                                goto error;
-                        }
-
-                        if (opts->flags >= 0 || opts->scaler != SWS_SCALE_AUTO)
-                            break;
-                    }
-                    if (opts->dst_w >= 0 || opts->dst_h >= 0)
-                        break;
-                    if (opts->scaler < 0)
-                        break;
-                }
-                if (opts->dst_w >= 0 || opts->dst_h >= 0)
-                    break;
-                if (opts->scaler < 0)
-                    break;
-            }
-        }
+        int ret = run_axes(opts, &tmp, axis + 1);
+        if (ret < 0)
+            return ret;
     }
 
-    ret = 0;
+    return 0;
+}
 
-error:
-    return ret;
+static int run_self_tests(const struct options *opts)
+{
+    return run_axes(opts, &(struct test_case) {0}, 0);
 }
 
 static int run_file_tests(const struct options *opts)
