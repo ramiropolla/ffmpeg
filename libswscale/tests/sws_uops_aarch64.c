@@ -22,8 +22,8 @@
 
 #include "libavutil/avassert.h"
 #include "libavutil/bprint.h"
+#include "libavutil/cpu.h"
 #include "libavutil/mem.h"
-#include "libavutil/thread.h"
 #include "libavutil/tree.h"
 #include "libswscale/graph.h"
 #include "libswscale/ops.h"
@@ -172,9 +172,12 @@ static int aarch64_uop_impl_cmp(const void *a, const void *b)
 }
 
 /*********************************************************************/
+/* One per slice thread */
 struct EnumPriv {
     struct AVTreeNode *root;
-    AVMutex lock;
+    SwsContext *ctx;
+    SwsGraph *graph;
+    int ret;
 };
 
 /* Insert the SwsAArch64UOpImplParams structure into the AVTreeNode. */
@@ -188,9 +191,7 @@ static int aarch64_collect_uop(const SwsAArch64UOpImplParams *params, struct Enu
         ret = AVERROR(ENOMEM);
         goto error;
     }
-    ff_mutex_lock(&s->lock);
     av_tree_insert(&s->root, copy, aarch64_uop_impl_cmp, &node);
-    ff_mutex_unlock(&s->lock);
     if (!node)
         copy = NULL;
 
@@ -257,6 +258,9 @@ static const SwsOpBackend backend_collect = {
 static int register_op(SwsContext *ctx, void *opaque, int threadnr,
                        SwsOpList *ops)
 {
+    const struct EnumPriv *threads = opaque;
+    const struct EnumPriv *s = &threads[threadnr];
+
     /* Skip ops lists which include filtering, since this is still not
      * supported. */
     for (int i = 0; i < ops->num_ops; i++) {
@@ -279,7 +283,7 @@ static int register_op(SwsContext *ctx, void *opaque, int threadnr,
         return AVERROR(ENOMEM);
 
     const int flags = SWS_OP_FLAG_DRY_RUN | SWS_OP_FLAG_SPLIT_MEMCPY;
-    return ff_sws_compile_pass(opaque, &backend_collect, &copy, flags, NULL, NULL);
+    return ff_sws_compile_pass(s->graph, &backend_collect, &copy, flags, NULL, NULL);
 }
 
 /*********************************************************************/
@@ -455,39 +459,63 @@ static int print_uop(void *opaque, void *elem)
     fprintf(fp, "%s\n", bp.str);
     av_bprint_finalize(&bp, NULL);
 
-    av_free(params);
+    return 0;
+}
 
+static int merge_uop(void *opaque, void *elem)
+{
+    struct EnumPriv *s = opaque;
+    int ret = aarch64_collect_uop(elem, s);
+    if (ret < 0)
+        s->ret = ret;
+    return 0;
+}
+
+static int free_uop(void *opaque, void *elem)
+{
+    av_free(elem);
     return 0;
 }
 
 /*********************************************************************/
 int main(int argc, char *argv[])
 {
-    struct EnumPriv s = { 0 };
     int ret = 1;
 
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
 
-    if (ff_mutex_init(&s.lock, NULL))
+    /* Use slice threading to speed up tree building */
+    const int nb_threads = FFMAX(av_cpu_count(), 1);
+    struct EnumPriv *threads = av_calloc(nb_threads, sizeof(*threads));
+    if (!threads)
         return 1;
 
-    SwsContext *ctx = sws_alloc_context();
-    if (!ctx)
-        goto fail;
+    for (int i = 0; i < nb_threads; i++) {
+        struct EnumPriv *s = &threads[i];
+        s->ctx   = sws_alloc_context();
+        s->graph = ff_sws_graph_alloc();
+        if (!s->ctx || !s->graph)
+            goto fail;
+        s->graph->ctx  = s->ctx;
+        s->ctx->opaque = s;
+    }
 
-    SwsGraph *graph = ff_sws_graph_alloc();
-    if (!graph)
-        goto fail;
+    struct EnumPriv *s = &threads[0];
+    s->ctx->threads = nb_threads;
 
-    graph->ctx = ctx;
-    ctx->opaque = &s;
-    ctx->threads = 0; /* use slice threading to speed up tree building */
-
-    ret = ff_sws_enum_op_lists(ctx, graph, NULL, NULL,
+    ret = ff_sws_enum_op_lists(s->ctx, threads, NULL, NULL,
                                ENUM_SCALE_ALL | ENUM_ROUNDING,
                                register_op);
+    if (ret < 0)
+        goto fail;
+
+    /* Merge the resulting trees into the first thread's */
+    for (int i = 1; i < nb_threads; i++)
+        av_tree_enumerate(threads[i].root, s, NULL, merge_uop);
+    if ((ret = s->ret) < 0)
+        goto fail;
 
     /**
      * Generate a C file with all the unique function parameter entries
@@ -498,13 +526,15 @@ int main(int argc, char *argv[])
     printf(" * To regenerate, run: make fate-sws-uops-entries-aarch64 GEN=1\n");
     printf(" */\n");
     printf("\n");
-    av_tree_enumerate(s.root, stdout, NULL, print_uop);
-
-    ff_sws_graph_free(&graph);
+    av_tree_enumerate(s->root, stdout, NULL, print_uop);
 
 fail:
-    av_tree_destroy(s.root);
-    sws_free_context(&ctx);
-    ff_mutex_destroy(&s.lock);
+    for (int i = 0; i < nb_threads; i++) {
+        av_tree_enumerate(threads[i].root, NULL, NULL, free_uop);
+        av_tree_destroy(threads[i].root);
+        ff_sws_graph_free(&threads[i].graph);
+        sws_free_context(&threads[i].ctx);
+    }
+    av_free(threads);
     return ret;
 }
