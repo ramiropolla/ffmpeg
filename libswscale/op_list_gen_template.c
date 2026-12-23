@@ -55,6 +55,7 @@ typedef enum SwsEnumFlags {
 struct EnumFmtPriv {
     SwsContext *ctx;
     const SwsLut3D *lut3d;
+    SwsLut3D *dummy_lut3d;
     SwsEnumFlags flags;
     int (*cb)(SwsContext *ctx, void *opaque, int threadnr, SwsOpList *ops);
     void *opaque;
@@ -64,11 +65,48 @@ struct EnumFmtPriv {
     int nb_src, nb_dst;
 };
 
-static int enum_ops_size(const struct EnumFmtPriv *s, int threadnr,
-                         SwsFormat src, SwsFormat dst)
+typedef struct EnumState {
+    int threadnr;
+    SwsFormat src, dst;
+} EnumState;
+
+typedef struct EnumAxis {
+    SwsEnumFlags flag; /* the axis is only enumerated if this flag is set */
+    int nb_values;
+    /* Applies value `idx`; returns false to skip it */
+    bool (*apply)(struct EnumFmtPriv *s, EnumState *st, int idx);
+} EnumAxis;
+
+/**
+ * Run `leaf` on every combination of values of the enabled `axes`, with
+ * the first axis varying slowest.
+ */
+static int enum_axes(struct EnumFmtPriv *s, const EnumState *st,
+                     const EnumAxis *axes, int nb_axes,
+                     int (*leaf)(struct EnumFmtPriv *s, const EnumState *st))
+{
+    if (!nb_axes)
+        return leaf(s, st);
+    if (!(s->flags & axes->flag))
+        return enum_axes(s, st, axes + 1, nb_axes - 1, leaf);
+
+    for (int i = 0; i < axes->nb_values; i++) {
+        EnumState tmp = *st;
+        if (!axes->apply(s, &tmp, i))
+            continue;
+        int ret = enum_axes(s, &tmp, axes + 1, nb_axes - 1, leaf);
+        if (ret < 0)
+            return ret;
+    }
+
+    return 0;
+}
+
+static int enum_ops_size(struct EnumFmtPriv *s, const EnumState *st)
 {
     int ret = 0;
     SwsOpList *ops = NULL;
+    SwsFormat src = st->src, dst = st->dst;
     bool incomplete = ff_infer_colors(&src.color, &dst.color);
     src.width = src.height = DUMMY_SIZE;
 
@@ -102,7 +140,7 @@ static int enum_ops_size(const struct EnumFmtPriv *s, int threadnr,
         if (ret < 0)
             goto fail;
 
-        ret = s->cb(s->ctx, s->opaque, threadnr, ops);
+        ret = s->cb(s->ctx, s->opaque, st->threadnr, ops);
         if (ret < 0)
             goto fail;
 
@@ -125,169 +163,116 @@ static bool fmt_has_range(const SwsFormat *fmt)
     return fmt_is_yuv(fmt) && !(fmt->desc->flags & AV_PIX_FMT_FLAG_FLOAT);
 }
 
-static int enum_ops_range(const struct EnumFmtPriv *s, int threadnr,
-                          SwsFormat src, SwsFormat dst)
+static bool apply_space(struct EnumFmtPriv *s, EnumState *st, int idx)
 {
-    const bool enum_range = s->flags & ENUM_COLOR_RANGE;
-    const bool enum_src   = enum_range && fmt_has_range(&src);
-    const bool enum_dst   = enum_range && fmt_has_range(&dst);
-
-    for (int src_r = 0; src_r < 1 + enum_src; src_r++) {
-        for (int dst_r = 0; dst_r < 1 + enum_dst; dst_r++) {
-            if (enum_src)
-                src.range = src_r ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-            if (enum_dst)
-                dst.range = dst_r ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-            int ret = enum_ops_size(s, threadnr, src, dst);
-            if (ret < 0)
-                return ret;
-        }
-    }
-
-    return 0;
-}
-
-static int enum_ops_space(const struct EnumFmtPriv *s, int threadnr,
-                          SwsFormat src, SwsFormat dst)
-{
-    int ret = enum_ops_range(s, threadnr, src, dst);
-    if (ret || !(s->flags & ENUM_COLOR_SPACE))
-        return ret;
-
-    const bool src_yuv = fmt_is_yuv(&src);
-    const bool dst_yuv = fmt_is_yuv(&dst);
-    SwsFormat src_c = src, dst_c = dst;
+    if (!idx)
+        return true;
 
     /**
      * This only checks each src and dst colorspace pair independently,
      * rather than testing every possible cross combination. However,
      * this results in the exact same set of uops being generated.
      */
-    for (enum AVColorSpace csp = 0; csp < AVCOL_SPC_NB; csp++) {
-        if (csp == AVCOL_SPC_UNSPECIFIED)
-            continue;
+    const enum AVColorSpace csp = (idx - 1) / 3;
+    const int sides = (idx - 1) % 3 + 1; /* 1 = src, 2 = dst, 3 = both */
+    if (csp == AVCOL_SPC_UNSPECIFIED)
+        return false;
 
-        const bool src_ok = src_yuv && sws_test_colorspace(csp, 0);
-        const bool dst_ok = dst_yuv && sws_test_colorspace(csp, 1);
-        src_c.csp = dst_c.csp = csp;
-
-        if (src_ok)
-            ret = enum_ops_range(s, threadnr, src_c, dst);
-        if (!ret && dst_ok)
-            ret = enum_ops_range(s, threadnr, src, dst_c);
-        if (!ret && src_ok && dst_ok)
-            ret = enum_ops_range(s, threadnr, src_c, dst_c);
-        if (ret)
-            return ret;
+    if (sides & 1) {
+        if (!fmt_is_yuv(&st->src) || !sws_test_colorspace(csp, 0))
+            return false;
+        st->src.csp = csp;
     }
 
-    return 0;
+    if (sides & 2) {
+        if (!fmt_is_yuv(&st->dst) || !sws_test_colorspace(csp, 1))
+            return false;
+        st->dst.csp = csp;
+    }
+
+    return true;
 }
 
-static int enum_ops_fmt(const struct EnumFmtPriv *s, int threadnr,
-                        enum AVPixelFormat src_fmt,
-                        enum AVPixelFormat dst_fmt)
+static bool apply_range(SwsFormat *fmt, int idx)
 {
-    SwsFormat src, dst;
-    ff_fmt_from_pixfmt(src_fmt, &src);
-    ff_fmt_from_pixfmt(dst_fmt, &dst);
-    return enum_ops_space(s, threadnr, src, dst);
+    if (!fmt_has_range(fmt))
+        return !idx;
+    fmt->range = idx ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    return true;
 }
+
+static bool apply_src_range(struct EnumFmtPriv *s, EnumState *st, int idx)
+{
+    return apply_range(&st->src, idx);
+}
+
+static bool apply_dst_range(struct EnumFmtPriv *s, EnumState *st, int idx)
+{
+    return apply_range(&st->dst, idx);
+}
+
+/* Varied per format pair; these may only modify `st` */
+static const EnumAxis pair_axes[] = {
+    { ENUM_COLOR_SPACE, 1 + 3 * AVCOL_SPC_NB, apply_space     },
+    { ENUM_COLOR_RANGE, 2,                    apply_src_range },
+    { ENUM_COLOR_RANGE, 2,                    apply_dst_range },
+};
 
 static int enum_fmt_slice(void *priv, int jobnr, int threadnr, int nb_jobs,
                           int nb_threads)
 {
-    const struct EnumFmtPriv *s = priv;
-    const int src_idx = jobnr / s->nb_dst;
-    const int dst_idx = jobnr % s->nb_dst;
-    return enum_ops_fmt(s, threadnr, s->srcs[src_idx], s->dsts[dst_idx]);
+    struct EnumFmtPriv *s = priv;
+    EnumState st = { .threadnr = threadnr };
+    ff_fmt_from_pixfmt(s->srcs[jobnr / s->nb_dst], &st.src);
+    ff_fmt_from_pixfmt(s->dsts[jobnr % s->nb_dst], &st.dst);
+    return enum_axes(s, &st, pair_axes, FF_ARRAY_ELEMS(pair_axes), enum_ops_size);
 }
 
-static int enum_fmt_pairs(struct EnumFmtPriv *s)
+static int enum_fmt_pairs(struct EnumFmtPriv *s, const EnumState *st)
 {
     const int nb_jobs = s->nb_src * s->nb_dst;
     assert(nb_jobs > 0);
     return ff_sws_thread_exec(s, enum_fmt_slice, s->ctx->threads, nb_jobs);
 }
 
-static int enum_lut3d(struct EnumFmtPriv *s)
+static bool apply_scaler(struct EnumFmtPriv *s, EnumState *st, int idx)
 {
-    int ret = enum_fmt_pairs(s);
-    if (ret < 0 || !(s->flags & ENUM_LUT3D))
-        return ret;
-
-    /* Dummy 3DLUT, to force generation of 3DLUT ops */
-    SwsLut3D *lut3d = ff_sws_lut3d_alloc();
-    if (!lut3d)
-        return AVERROR(ENOMEM);
-
-    s->lut3d = lut3d;
-    for (int dynamic = 0; dynamic < 2 && ret >= 0; dynamic++) {
-        lut3d->dynamic = dynamic;
-        ret = enum_fmt_pairs(s);
-    }
-
-    s->lut3d = NULL;
-    av_refstruct_unref(&lut3d);
-    return ret;
+    if (idx == SWS_SCALE_AUTO)
+        return false;
+    s->ctx->scaler = idx;
+    return true;
 }
 
-static int enum_rounding(struct EnumFmtPriv *s)
+static bool apply_dither(struct EnumFmtPriv *s, EnumState *st, int idx)
 {
-    int ret = 0;
-    if (!(s->flags & ENUM_ROUNDING))
-        return enum_lut3d(s);
-
-    const SwsFlags flags = s->ctx->flags;
-    for (int i = 0; i < 2; i++) {
-        s->ctx->flags = i ? (flags |  SWS_ACCURATE_RND)
-                          : (flags & ~SWS_ACCURATE_RND);
-        ret = enum_lut3d(s);
-        if (ret < 0)
-            break;
-    }
-
-    s->ctx->flags = flags;
-    return ret;
+    if (idx == SWS_DITHER_AUTO)
+        return false;
+    s->ctx->dither = idx;
+    return true;
 }
 
-static int enum_dither(struct EnumFmtPriv *s)
+static bool apply_rounding(struct EnumFmtPriv *s, EnumState *st, int idx)
 {
-    int ret = 0;
-    if (!(s->flags & ENUM_DITHER))
-        return enum_rounding(s);
-
-    const SwsDither dither = s->ctx->dither;
-    for (SwsDither d = 0; d < SWS_DITHER_NB; d++) {
-        if (d == SWS_DITHER_AUTO)
-            continue;
-        s->ctx->dither = d;
-        ret = enum_rounding(s);
-        if (ret < 0)
-            break;
-    }
-
-    s->ctx->dither = dither;
-    return ret;
+    s->ctx->flags = idx ? (s->ctx->flags |  SWS_ACCURATE_RND)
+                        : (s->ctx->flags & ~SWS_ACCURATE_RND);
+    return true;
 }
 
-static int enum_scaler(struct EnumFmtPriv *s)
+static bool apply_lut3d(struct EnumFmtPriv *s, EnumState *st, int idx)
 {
-    int ret = 0;
-    if (!(s->flags & ENUM_SCALER))
-        return enum_dither(s);
-
-    const SwsScaler scaler = s->ctx->scaler;
-    for (SwsScaler sc = SWS_SCALE_AUTO + 1; sc < SWS_SCALE_NB; sc++) {
-        s->ctx->scaler = sc;
-        ret = enum_dither(s);
-        if (ret < 0)
-            break;
-    }
-
-    s->ctx->scaler = scaler;
-    return ret;
+    s->lut3d = idx ? s->dummy_lut3d : NULL;
+    if (idx)
+        s->dummy_lut3d->dynamic = idx == 2;
+    return true;
 }
+
+/* Shared by all threads; varied outside of the threaded section */
+static const EnumAxis ctx_axes[] = {
+    { ENUM_SCALER,   SWS_SCALE_NB,  apply_scaler   },
+    { ENUM_DITHER,   SWS_DITHER_NB, apply_dither   },
+    { ENUM_ROUNDING, 2,             apply_rounding },
+    { ENUM_LUT3D,    3,             apply_lut3d    }, /* none, static, dynamic */
+};
 
 static int count_pix_fmts(const enum AVPixelFormat *fmts)
 {
@@ -344,5 +329,23 @@ int ff_sws_enum_op_lists(SwsContext *ctx, void *opaque,
     if (!s.nb_src || !s.nb_dst)
         return 0;
 
-    return enum_scaler(&s);
+    if (flags & ENUM_LUT3D) {
+        /* Dummy 3DLUT, to force generation of 3DLUT ops */
+        s.dummy_lut3d = ff_sws_lut3d_alloc();
+        if (!s.dummy_lut3d)
+            return AVERROR(ENOMEM);
+    }
+
+    const SwsFlags ctx_flags = ctx->flags;
+    const SwsDither dither   = ctx->dither;
+    const SwsScaler scaler   = ctx->scaler;
+
+    int ret = enum_axes(&s, &(EnumState) {0}, ctx_axes,
+                        FF_ARRAY_ELEMS(ctx_axes), enum_fmt_pairs);
+
+    ctx->flags  = ctx_flags;
+    ctx->dither = dither;
+    ctx->scaler = scaler;
+    av_refstruct_unref(&s.dummy_lut3d);
+    return ret;
 }
