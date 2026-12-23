@@ -224,6 +224,10 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     int block_size = (uops->pixel_size_max == 4) ? 8 : 16;
 
     for (int i = 0; i < uops->num_ops; i++) {
+        /* No aarch64 LUT_3D kernel yet */
+        if (uops->ops[i].uop == SWS_UOP_LUT_3D)
+            continue;
+
         SwsAArch64UOpImplParams params = { 0 };
         convert_to_aarch64_impl(&uops->ops[i], block_size, SWS_BITEXACT, &params);
         ret = aarch64_collect_uop(&params, s);
@@ -506,7 +510,7 @@ int main(int argc, char *argv[])
     s->ctx->threads = nb_threads;
 
     ret = ff_sws_enum_op_lists(s->ctx, threads, NULL, NULL,
-                               ENUM_SCALE_ALL | ENUM_ROUNDING,
+                               ENUM_SCALE_ALL | ENUM_ROUNDING | ENUM_LUT3D,
                                register_op);
     if (ret < 0)
         goto fail;
